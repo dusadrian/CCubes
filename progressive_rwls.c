@@ -2424,6 +2424,33 @@ progressive_native_feasibility_jump_improve(
     }
     stats->proposed_family_states = family_count;
     family_count = rwls_work_admitted_families(family_count, options);
+    ProgressiveNativeFeasibilityJumpOptions parallel_options;
+    if (options->parallelize_automatic_families && !options->logical_family_count) {
+        const int cohort = options->mixed_soft_worker_divisor;
+        /* A mixed round uses the whole cohort. Its fixed-only retry uses
+           one fewer family per cohort and still needs a full team. */
+        const int retry_width = cohort - (options->worker_policy == PROGRESSIVE_RWLS_WORKER_MIXED);
+        const int max_cohorts = RWLS_MAX_LOGICAL_FAMILIES / cohort;
+        int cohorts = 1 + (physical_thread_count - 1) / retry_width;
+        if (cohorts > max_cohorts) cohorts = max_cohorts;
+        int parallel_families = cohorts * cohort;
+        if (parallel_families > family_count &&
+            options->budget_mode == PROGRESSIVE_RWLS_BUDGET_WORK) {
+            uint64_t allowance = rwls_saturating_product(
+                options->steps_per_family, (uint64_t)family_count
+            );
+            if (options->round_step_limit && options->round_step_limit < allowance)
+                allowance = options->round_step_limit;
+            /* Each additional family must be able to take a search step. */
+            if ((uint64_t)parallel_families > allowance)
+                parallel_families = (int)(allowance / (uint64_t)cohort) * cohort;
+            parallel_options = *options;
+            parallel_options.round_step_limit = allowance;
+            options = &parallel_options;
+        }
+        if (parallel_families > family_count) family_count = parallel_families;
+        if (family_count > stats->proposed_family_states) stats->proposed_family_states = family_count;
+    }
     stats->work_admitted_family_states = family_count;
     uint64_t allocated_bytes = 0;
     if (!estimate_peak_memory(

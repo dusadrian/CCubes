@@ -49,8 +49,9 @@ typedef struct {
     int max_adaptive_rounds;
     int requested_threads;
     /* Zero: chart/incumbent-sized policy cohorts, limited by the work budget
-       at the requested depth, then memory, independently of physical threads.
-       Positive: exact family count (the shared work cap still applies). */
+       at the requested depth. Native IPC may spread those steps across extra
+       families before applying the memory limit. Positive: exact family count
+       (the shared work cap still applies). */
     int logical_family_count;
     int tabu_tenure;
     int mixed_soft_worker_divisor;
@@ -72,6 +73,9 @@ typedef struct {
     /* Verified for this fixed master only. Zero means no supplied bound. */
     int cardinality_lower_bound;
     bool stop_on_stall;
+    /* Widen automatic native IPC recovery to the executor team, sharing
+       the existing round allowance among independent restart families. */
+    bool parallelize_automatic_families;
 } ProgressiveNativeFeasibilityJumpOptions;
 
 typedef struct {

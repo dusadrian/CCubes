@@ -1721,6 +1721,7 @@ static ProgressiveCoverStatus apply_native_feasibility_jump(
     jump_options.stop_on_stall = options->stop_on_stalled_recovery;
     jump_options.seed = progressive_column_pool_fingerprint(prepared);
     jump_options.requested_threads = options->requested_threads;
+    jump_options.parallelize_automatic_families = true;
     jump_options.logical_family_count =
         options->native_feasibility_jump_logical_families;
     jump_options.memory_budget_bytes =
