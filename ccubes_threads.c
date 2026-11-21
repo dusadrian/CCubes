@@ -62,9 +62,7 @@ const char *ccubes_thread_backend(void) {
 }
 
 int ccubes_available_thread_count(void) {
-    /* Capture the process allocation before OpenMP binds its master thread.
-       Re-reading that thread's affinity after a parallel region can report
-       one CPU even though the process has a much larger allocation. */
+    /* Cache the allocation used to size worker teams. */
     static atomic_int allocation = 0;
     int cached = atomic_load_explicit(&allocation, memory_order_relaxed);
     if (cached > 0) return cached;
@@ -95,6 +93,15 @@ int ccubes_available_thread_count(void) {
         free(mask);
         if (rc == 0 || error != EINVAL) break;
     }
+#if defined(HAVE_OPENMP) && _OPENMP >= 201307
+    /* OpenMP can pin the initial thread to its first place before main.
+       Its Linux mask then describes only that place, while the runtime
+       knows how many processors are available for the team. */
+    if (omp_get_place_num() >= 0) {
+        int processors = omp_get_num_procs();
+        if (processors > 0) available = processors;
+    }
+#endif
 #endif
 #endif
 #if defined(HAVE_OPENMP)
