@@ -123,6 +123,7 @@ Arguments with values accept either `--name VALUE` or `--name=VALUE`. A dash in 
 | `--log-file` | File path | Append run diagnostics and solver logs for any backend and output count; defaults to debug level `1` unless `--debug` is supplied. |
 | `--help` | — | Print usage and the complete argument list, then exit. |
 | `--progressive-cover` | — | Select IPC; equivalent to `--route ipc`. |
+| `--ipc-fast` | — | Select fast IPC. Recovery stops at the verified lower bound for the current pool and ends an ordinary retry loop after one round that fails to reduce the best number of uncovered rows. Exact pricing and final literal polishing default to off. No per-output time target is required. |
 | `--route` | `auto`, `ordinary`, `ipc` | Select the minimization pipeline; default `ordinary`. The legacy value `e0` means `ordinary`. |
 | `--literal-polish` | `0`, `1`, `2`, `3` | IPC finishing: off, one pass (default), yield-gated passes, or four passes. |
 | `--pool-input` | File path | Load a validated single-output IPC pool and continue normal minimization. |

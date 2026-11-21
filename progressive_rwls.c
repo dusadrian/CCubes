@@ -2291,6 +2291,9 @@ static bool search_target_adaptive(
         );
         if (round_best_uncovered < best_failed_uncovered) {
             best_failed_uncovered = round_best_uncovered;
+        } else if (options->stop_on_stall && work_mode && !sustained &&
+                   !options->round_deadline_nanoseconds) {
+            break;
         }
         if (stats->deadline_reached) break;
         previous_round_nanoseconds =

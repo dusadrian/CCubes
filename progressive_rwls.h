@@ -71,6 +71,7 @@ typedef struct {
     double sustained_patience_seconds;
     /* Verified for this fixed master only. Zero means no supplied bound. */
     int cardinality_lower_bound;
+    bool stop_on_stall;
 } ProgressiveNativeFeasibilityJumpOptions;
 
 typedef struct {

@@ -895,8 +895,8 @@ int main(int argc, char *argv[])
         if (ROUTE_MODE_FROM_FLAG && ROUTE_MODE == CCUBES_ROUTE_ORDINARY) {
             fprintf(
                 stderr,
-                "Error: --progressive-cover requests the progressive path "
-                "and --route=e0 forbids it.\n"
+                "Error: %s requests IPC and conflicts with the ordinary route.\n",
+                options.ipc_fast ? "--ipc-fast" : "--progressive-cover"
             );
             return 1;
         }
@@ -1380,6 +1380,7 @@ int main(int argc, char *argv[])
             progressive_stable_horizons
         );
         progressive_options.requested_threads = THREADS;
+        progressive_options.stop_on_stalled_recovery = options.ipc_fast;
         if (progressive_memory_mb > 0) {
             progressive_options.memory_budget_bytes =
                 (uint64_t)progressive_memory_mb * UINT64_C(1048576);
@@ -1418,6 +1419,8 @@ int main(int argc, char *argv[])
             ccubes_option(OPTION_PROGRESSIVE_EXACT_PRICING);
         if (ipc_exact_pricing) {
             progressive_options.native_exact_pricing = atoi(ipc_exact_pricing) == 1;
+        } else if (options.ipc_fast) {
+            progressive_options.native_exact_pricing = false;
         }
 
         progressive_options.greedy_anchor_percent =

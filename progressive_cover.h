@@ -99,6 +99,7 @@ typedef struct {
     /* Exact full-table pricing inside the native IPC loop, with node
      * re-pricing once global calls stop finding cubes. */
     bool native_exact_pricing;
+    bool stop_on_stalled_recovery;
 
     bool unlimited_tail_growth;
 

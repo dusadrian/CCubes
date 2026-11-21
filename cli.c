@@ -20,7 +20,7 @@
 typedef enum {
     BITS, THREADS, WEIGHTS, SOLVER, EFFORT, DETERMINISTIC, CERTIFY,
     POOL, LOCK_STATS, DEBUG, DEBUG_FILE, LOG_FILE, HELP,
-    PROGRESSIVE_COVER, ROUTE, LITERAL_POLISH,
+    PROGRESSIVE_COVER, IPC_FAST, ROUTE, LITERAL_POLISH,
     CHECKPOINT_AFTER, CHECKPOINT_EVERY, CHECKPOINT, RESUME, INSPECT, INSPECT_LEVEL,
     CERTIFY_SYSTEMATIC, CERTIFICATION_TIME_LIMIT, SYSTEMATIC_SAT_OVERLAP,
     SYSTEMATIC_WEIGHTED_SECONDS, SYSTEMATIC_NATIVE_SAT_SECONDS, SYSTEMATIC_VERIFIER_SECONDS,
@@ -52,6 +52,7 @@ static const Option option_table[] = {
     {"log-file", NULL, true, LOG_FILE, "append run diagnostics and solver logs for any backend; defaults to debug level 1"},
     {"help", "h", false, HELP, "show this help message"},
     {"progressive-cover", NULL, false, PROGRESSIVE_COVER, "select IPC (same as --route ipc)"},
+    {"ipc-fast", NULL, false, IPC_FAST, "select fast IPC with progress-based recovery; exact pricing and literal polishing default off"},
     {"route", NULL, true, ROUTE, "ordinary (default, legacy: e0), auto, or ipc"},
     {"literal-polish", NULL, true, LITERAL_POLISH, "IPC finishing: 0 off, 1 one pass (default), 2 yield-gated, 3 four passes"},
     {"checkpoint-after", NULL, true, CHECKPOINT_AFTER, "elapsed seconds before requesting an ordinary projection checkpoint and exit at a safe frontier. 0 disables"},
@@ -220,6 +221,11 @@ static bool apply_option(OptionId id, char *value, CliOptions *o) {
         case LOG_FILE: o->log_file = value; return true;
         case HELP: return true;
         case PROGRESSIVE_COVER: o->progressive_cover = true; return true;
+        case IPC_FAST:
+            o->progressive_cover = true;
+            o->ipc_fast = true;
+            if (!o->literal_polish_explicit) o->literal_polish = 0;
+            return true;
         case ROUTE:
             if (strcmp(value, "auto") && strcmp(value, "ordinary") && strcmp(value, "e0") && strcmp(value, "ipc")) return false;
             o->route = !strcmp(value, "ordinary") ? "e0" : value;

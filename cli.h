@@ -48,6 +48,7 @@ typedef struct {
     char *destination;
     bool legacy_options;
     bool progressive_cover;
+    bool ipc_fast;
     const char *route;
     int literal_polish;
     bool literal_polish_explicit;
