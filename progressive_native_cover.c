@@ -1713,6 +1713,11 @@ static ProgressiveCoverStatus apply_native_feasibility_jump(
 
     ProgressiveNativeFeasibilityJumpOptions jump_options;
     progressive_native_feasibility_jump_options_default(&jump_options);
+    if (native_bound_is_fresh(master, result) &&
+        result->integer_best_bound >= 1 &&
+        result->integer_best_bound <= result->cardinality) {
+        jump_options.cardinality_lower_bound = (int)result->integer_best_bound;
+    }
     jump_options.seed = progressive_column_pool_fingerprint(prepared);
     jump_options.requested_threads = options->requested_threads;
     jump_options.logical_family_count =

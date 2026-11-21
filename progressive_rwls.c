@@ -2545,13 +2545,16 @@ progressive_native_feasibility_jump_improve(
         (size_t)incumbent_cardinality * sizeof(int)
     );
     int best_cardinality = incumbent_cardinality;
+    const int minimum = options->cardinality_lower_bound > 1 &&
+        options->cardinality_lower_bound <= incumbent_cardinality
+        ? options->cardinality_lower_bound : 1;
     uint64_t work_epoch = 0;
     bool search_finished = false;
     stats->sustained_last_progress_nanoseconds = started;
-    while (best_cardinality > 1 && !search_finished) {
+    while (best_cardinality > minimum && !search_finished) {
         const int epoch_start_improvements = stats->targets_improved;
         stats->work_epochs++;
-        while (best_cardinality > 1) {
+        while (best_cardinality > minimum) {
             stats->targets_attempted++;
             int best_failed_uncovered = master->rows;
             stats->deadline_reached = false;

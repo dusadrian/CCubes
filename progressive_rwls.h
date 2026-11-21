@@ -69,6 +69,8 @@ typedef struct {
      * smaller cover (counted from the start or the last improvement);
      * 0 keeps searching until the deadline. */
     double sustained_patience_seconds;
+    /* Verified for this fixed master only. Zero means no supplied bound. */
+    int cardinality_lower_bound;
 } ProgressiveNativeFeasibilityJumpOptions;
 
 typedef struct {
