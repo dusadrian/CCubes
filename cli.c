@@ -39,7 +39,7 @@ typedef struct {
 /* Parsing and help share one registry. */
 static const Option option_table[] = {
     {"bits-per-word", "b", true, BITS, "8, 16, 32, or 64 (default). Legacy 128 uses 64"},
-    {"threads", "t", true, THREADS, "CPU worker threads; 0 (default) uses available cores"},
+    {"threads", "t", true, THREADS, "CPU workers: 0 uses available cores (default); auto tunes projection"},
     {"weights", "w", true, WEIGHTS, "none, complexity (default), or sharing"},
     {"solver", "s", true, SOLVER, "hybrid (default) or gurobi"},
     {"effort", "e", true, EFFORT, "hybrid effort: 0 (default), 1, or 2"},
@@ -137,7 +137,10 @@ static bool apply_option(OptionId id, char *value, CliOptions *o) {
                 (number != 8 && number != 16 && number != 32 && number != 64 && number != 128)) return false;
             o->bits_per_word = number;
             return true;
-        case THREADS: return parse_integer(value, &o->threads);
+        case THREADS:
+            o->adaptive_projection = !strcmp(value, "auto");
+            if (o->adaptive_projection) { o->threads = 0; return true; }
+            return parse_integer(value, &o->threads);
         case WEIGHTS:
             if (!strcmp(value, "none")) o->weights = 0;
             else if (!strcmp(value, "complexity")) o->weights = 1;

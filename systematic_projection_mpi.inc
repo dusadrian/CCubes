@@ -7,6 +7,28 @@ static int systematic_rank;
 static int systematic_ranks = 1;
 static bool systematic_workers_ready;
 
+/* The submission host supplies up to three comparable whole-job timings per
+ * candidate, in nanoseconds. Run before MPI_Init, without a job allocation. */
+static int systematic_plan_nodes(const char *limit_text) {
+    char *tail;
+    long limit = strtol(limit_text, &tail, 10);
+    if (!*limit_text || *tail || limit < 1 || limit > INT_MAX) return 2;
+    ccubes_adaptive_team policy = {0};
+    int candidate = ccubes_adaptive_team_choose(&policy, limit, 1, (int)limit);
+    int ranks;
+    unsigned long long ns;
+    int fields;
+    while ((fields = scanf("%d %llu", &ranks, &ns)) == 2) {
+        if (ranks < 1 || ranks > limit || !ns) return 2;
+        if (candidate != ranks || policy.settled) continue;
+        ccubes_adaptive_team_observe(&policy, ns);
+        candidate = ccubes_adaptive_team_choose(&policy, limit, 1, (int)limit);
+    }
+    if (fields != EOF || ferror(stdin)) return 2;
+    printf("%d\n", candidate);
+    return 0;
+}
+
 static void systematic_require(bool ok, const char *reason) {
     if (ok) return;
     fprintf(stderr, "Error: systematic MPI rank %d: %s\n", systematic_rank, reason);
@@ -55,17 +77,17 @@ static void systematic_records(PIstorage *pi, int first, int count, int words, i
     systematic_transfer(pi->shared + first, (size_t)count * sizeof(int), peer);
 }
 
-static uint64_t systematic_boundary(uint64_t tasks, int rank) {
+static uint64_t systematic_boundary(uint64_t tasks, int rank, int ranks) {
     /* Quotient/remainder avoids overflowing tasks * rank. */
-    uint64_t quotient = tasks / (uint64_t)systematic_ranks;
-    uint64_t remainder = tasks % (uint64_t)systematic_ranks;
+    uint64_t quotient = tasks / (uint64_t)ranks;
+    uint64_t remainder = tasks % (uint64_t)ranks;
     return quotient * (uint64_t)rank + ((uint64_t)rank < remainder ? (uint64_t)rank : remainder);
 }
 
 typedef struct {
     uint64_t first_task, end_task;
     int level, inputs, outputs, words;
-    bool checkpointing, overlap;
+    bool checkpointing, overlap, automatic;
 } SystematicJob;
 
 /* Earlier levels are immutable. Keep already collected current-level
@@ -98,10 +120,11 @@ static void systematic_local_worker(uint64_t begin, uint64_t end, uint64_t strid
     pi_search_range_worker(begin, end, stride, id, workers, &local);
 }
 
-static void systematic_run_shard(PIWorkerContext *ctx, uint64_t first, uint64_t end, int threads) {
+static void systematic_run_shard(PIWorkerContext *ctx, uint64_t first, uint64_t end, int threads, int ranks) {
+    if (systematic_rank >= ranks) return;
     uint64_t tasks = end - first;
-    uint64_t begin = first + systematic_boundary(tasks, systematic_rank);
-    uint64_t limit = first + systematic_boundary(tasks, systematic_rank + 1);
+    uint64_t begin = first + systematic_boundary(tasks, systematic_rank, ranks);
+    uint64_t limit = first + systematic_boundary(tasks, systematic_rank + 1, ranks);
     systematic_require(begin == limit || ccubes_parallel_for(
         begin, limit, threads, true, systematic_local_worker, ctx
     ), "could not launch projection workers");
@@ -118,13 +141,16 @@ static double systematic_elapsed(const PIWorkerContext *ctx) {
 /* Check the coordinator's clock between batches. One wave across all ranks
  * is the minimum useful granularity for large teams. Keep small teams from
  * paying for one collective per support. */
-static uint64_t systematic_batches(PIWorkerContext *ctx, const SystematicJob *job, int threads) {
+static uint64_t systematic_batches(PIWorkerContext *ctx, const SystematicJob *job, int threads,
+                                   ProjectionResources *policy) {
     uint64_t first = job->first_task;
     uint64_t batch_size = (uint64_t)systematic_ranks * (uint64_t)threads;
     if (batch_size < 32) batch_size = 32;
 
+    if (!systematic_rank && job->automatic) projection_begin(policy, threads, systematic_ranks);
     for (;;) {
-        uint64_t end = first;
+        struct { uint64_t end; int ranks, threads; } block = {first, systematic_ranks, threads};
+        uint64_t started = 0;
         if (!systematic_rank) {
             bool save = false;
             if (job->checkpointing) {
@@ -142,15 +168,38 @@ static uint64_t systematic_batches(PIWorkerContext *ctx, const SystematicJob *jo
             }
             if (!save && !proved && first < job->end_task) {
                 uint64_t remaining = job->end_task - first;
-                end = (job->checkpointing || job->overlap) && remaining > batch_size
-                    ? first + batch_size : job->end_task;
+                uint64_t count = remaining;
+                if (job->automatic) {
+                    projection_choose(policy, threads, systematic_ranks);
+                    count = projection_block(policy, remaining);
+                    if (policy->distributed.settled && policy->distributed.best_nanoseconds)
+                        batch_size = 1 + UINT64_C(50000000) / policy->distributed.best_nanoseconds;
+                    else if (policy->local.settled && policy->local.best_nanoseconds)
+                        batch_size = 1 + UINT64_C(50000000) / policy->local.best_nanoseconds;
+                    block.ranks = policy->ranks;
+                    block.threads = policy->threads;
+                }
+                if ((job->checkpointing || job->overlap) && count > batch_size)
+                    count = batch_size;
+                block.end = first + count;
+                if (job->automatic) started = ccubes_monotonic_nanoseconds();
             }
         }
-        systematic_transfer(&end, sizeof(end), -1);
-        if (end == first) return first;
-        systematic_run_shard(ctx, first, end, threads);
-        if (job->checkpointing || job->overlap) MPI_Barrier(MPI_COMM_WORLD);
-        first = end;
+        systematic_transfer(&block, sizeof(block), -1);
+        if (block.end == first) return first;
+        int workers = job->automatic && block.threads < threads ? block.threads : threads;
+        systematic_run_shard(ctx, first, block.end, workers, block.ranks);
+        if (job->automatic || job->checkpointing || job->overlap) MPI_Barrier(MPI_COMM_WORLD);
+        if (job->automatic && !systematic_rank) {
+            uint64_t elapsed = ccubes_monotonic_nanoseconds() - started;
+            projection_observe(policy, block.end - first, elapsed);
+            DBG_INFO_BLOCK {
+                fprintf(debug_out, "CCUBES_PI_RESOURCES level=%d ranks=%d threads=%d "
+                        "tasks=%llu ns=%llu\n", job->level, block.ranks, block.threads,
+                        (unsigned long long)(block.end - first), (unsigned long long)elapsed);
+            }
+        }
+        first = block.end;
     }
 }
 
@@ -166,7 +215,7 @@ static void systematic_follow(PIWorkerContext *ctx, int threads) {
         systematic_prefix(ctx, NULL, base);
         systematic_require(build_pi_coverage_indices(&ctx->coverage_indices, ctx->PInfo,
             ctx->noutputs, base, ctx->implicant_words), "could not build the completed-level index");
-        systematic_batches(ctx, &job, threads);
+        systematic_batches(ctx, &job, threads, NULL);
         uint64_t rejected = 0;
         for (int o = 0; o < ctx->noutputs; ++o)
             rejected += atomic_load(&ctx->coverage_indices[o].subsumption_rejections);
@@ -182,10 +231,12 @@ static void systematic_follow(PIWorkerContext *ctx, int threads) {
 }
 
 static uint64_t systematic_dispatch(PIWorkerContext *ctx, const int *level_start,
-                                    uint64_t first, uint64_t end, int threads) {
+                                    uint64_t first, uint64_t end, int threads, bool automatic,
+                                    ProjectionResources *policy) {
     SystematicJob job = {
         .first_task = first, .end_task = end, .level = ctx->k, .inputs = ctx->ninputs,
         .outputs = ctx->noutputs, .words = ctx->implicant_words,
+        .automatic = automatic,
         .checkpointing = ctx->checkpoint_deadline_sec > 0.0,
         .overlap = systematic_overlap.running >= 0 && systematic_overlap.jobs != NULL
     };
@@ -193,7 +244,7 @@ static uint64_t systematic_dispatch(PIWorkerContext *ctx, const int *level_start
     systematic_transfer(&job, sizeof(job), -1);
     int base[ctx->noutputs];
     systematic_prefix(ctx, level_start, base);
-    uint64_t frontier = systematic_batches(ctx, &job, threads);
+    uint64_t frontier = systematic_batches(ctx, &job, threads, policy);
     for (int o = 0; o < ctx->noutputs; ++o) {
         const PIstorage *pi = &ctx->PInfo[o];
         for (int i = base[o]; i < pi->foundPI; ++i)

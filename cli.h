@@ -18,6 +18,7 @@
 typedef struct {
     int bits_per_word;
     int threads;
+    bool adaptive_projection;
     int weights;
     int solver;
     int effort;

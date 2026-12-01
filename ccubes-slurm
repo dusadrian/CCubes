@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""Submit an ordinary systematic projection run with automatic resource selection."""
+import argparse
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as src:
+        for chunk in iter(lambda: src.read(1 << 20), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def input_class(path):
+    """Keep unrelated workloads out of the wall-time comparison."""
+    inputs = outputs = rows = wild = on = care = 0
+    with open(path) as src:
+        for line in src:
+            fields = line.partition('#')[0].split()
+            if len(fields) == 2 and fields[0] == '.i':
+                inputs = int(fields[1])
+            elif len(fields) == 2 and fields[0] == '.o':
+                outputs = int(fields[1])
+            elif fields and not fields[0].startswith('.'):
+                rows += 1
+                if len(fields) != 2 or len(fields[0]) != inputs or len(fields[1]) != outputs:
+                    return ['input', digest(path)]
+                wild += fields[0].count('-')
+                on += fields[1].count('1')
+                care += fields[1].count('0') + fields[1].count('1')
+    if not (inputs and outputs and rows):
+        return ['input', digest(path)]
+    return [inputs, outputs, rows, (1 + 8 * wild // (rows * inputs)) if wild else 0,
+            8 * on // max(1, care), 8 * care // (rows * outputs)]
+
+
+def topology(args):
+    cmd = ['sinfo', '--local', '--Node', '--noheader', '--partition', args.partition,
+           '--format=%N|%X|%Y|%c|%f|%T|%V']
+    required = set(args.constraint.split('&')) if args.constraint else set()
+    families = {}
+    for line in subprocess.check_output(cmd, universal_newlines=True).splitlines():
+        name, sockets, cores, cpus, features, state, cluster = line.strip().split('|')
+        available = set(features.split(',')) - {'(null)', ''}
+        if not required.issubset(available):
+            continue
+        if state.rstrip('-+') not in ('idle', 'allocated', 'mixed', 'completing'):
+            continue
+        family = (min(int(cpus), int(sockets) * int(cores)), tuple(sorted(available)))
+        families.setdefault(family, set()).add(name)
+    if not families:
+        raise ValueError('no eligible nodes match this partition and feature')
+    # Select a family Slurm can identify using positive features. For example
+    # CARC has identical CPUs behind two different network fabrics.
+    for family in sorted(families, key=lambda f: (-len(families[f]), f)):
+        capacity, features = family
+        if all(other == family or not set(features).issubset(other[1]) for other in families):
+            break
+    else:
+        raise ValueError('select a partition with distinguishable compute-node types')
+    if len(families) > 1:
+        args.constraint = '&'.join(features)
+    config = subprocess.check_output(['scontrol', 'show', 'config'], universal_newlines=True)
+    cluster = re.search(r'^ClusterName\s*=\s*(\S+)', config, re.M)
+    if not cluster:
+        raise ValueError('Slurm did not identify the cluster')
+    return len(families[family]), capacity, [cluster[1], args.partition, features, capacity]
+
+
+def nearby(shape, previous):
+    if previous == shape:
+        return 0.0
+    if not shape or not previous or isinstance(shape[0], str) or isinstance(previous[0], str):
+        return math.inf
+    # Compare dimensions on a relative scale and keep distinctly different
+    # care densities and pattern types in separate calibration populations.
+    if (shape[3] == 0) != (previous[3] == 0):
+        return math.inf
+    dims = [abs(math.log2(a / b)) for a, b in zip(shape[:3], previous[:3])]
+    density = max(abs(a - b) for a, b in zip(shape[3:], previous[3:]))
+    if max(dims) > 0.5 or density > 1:
+        return math.inf
+    return sum(dims) + density / 8
+
+
+def cached_samples(directory, limit, shape):
+    by_width = {}
+    if directory.exists():
+        for filename in directory.glob('*.json'):
+            with filename.open() as src:
+                sample = json.load(src)
+            width = sample['nodes']
+            distance = nearby(shape, sample['shape'])
+            if not (1 <= width <= limit and math.isfinite(distance)):
+                continue
+            if distance:
+                # Scale only PI work. The deepest observed projection level
+                # dominates the number of combinations on a growing frontier.
+                n, old_n = shape[0], sample['shape'][0]
+                k = sample['level']
+                if not 1 <= k <= min(n, old_n):
+                    continue
+                log_ratio = sum(math.log((n - i) / (old_n - i)) for i in range(k))
+                ratio = math.exp(max(-4, min(4, log_ratio)))
+                ratio *= shape[1] * shape[2] / (sample['shape'][1] * sample['shape'][2])
+                sample['wall_ns'] += round((ratio - 1) * sample['pi_ns'])
+                sample['solver_ns'] += round((ratio - 1) * sample['pi_ns'])
+                sample['pi_ns'] = round(ratio * sample['pi_ns'])
+            by_width.setdefault(width, []).append((distance, -filename.stat().st_mtime_ns,
+                                                  filename.name, sample))
+    return {width: [entry[-1] for entry in sorted(rows)[:3]] for width, rows in by_width.items()}
+
+
+def run_job(plan):
+    src, dst, binary = map(Path, (plan['source'], plan['destination'], plan['binary']))
+    if digest(src) != plan['source_hash'] or digest(binary) != plan['binary_hash']:
+        raise ValueError('input or executable changed after submission')
+    if dst.exists():
+        raise ValueError('destination already exists')
+    nodes, cores = plan['nodes'], plan['cores']
+    cmd = ['srun', '--kill-on-bad-exit=1', '--nodes', str(nodes), '--ntasks', str(nodes),
+           '--ntasks-per-node=1', '--cpus-per-task', str(cores), '--cpu-bind=cores']
+    if plan['mpi']:
+        cmd.append('--mpi=' + plan['mpi'])
+    # Publish only a completed cover. Concurrent jobs targeting the same
+    # destination cannot overwrite each other's results.
+    with tempfile.TemporaryDirectory(dir=str(dst.parent), prefix='.ccubes-') as scratch:
+        temporary = Path(scratch) / dst.name
+        cmd += [str(binary)] + plan['flags'] + [str(src), str(temporary)]
+        env = dict(os.environ, OMP_NUM_THREADS=str(cores), OMP_PLACES='cores', OMP_PROC_BIND='close')
+        started = int(time.monotonic() * 1e9)
+        timing = None
+        level = 0
+        with subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              universal_newlines=True, errors='replace') as child:
+            for line in child.stdout:
+                print(line, end='', flush=True)
+                stage = re.match(r'^CCUBES_SYSTEMATIC_MPI level=(\d+)', line)
+                if stage:
+                    level = max(level, int(stage[1]))
+                m = re.match(r'^CCUBES_TIMING_TOTAL pi_generation=(\S+) scp=\S+ other=\S+ total=(\S+)', line)
+                if m:
+                    timing = [float(value) for value in m.groups()]
+            status = child.wait()
+        wall = int(time.monotonic() * 1e9) - started
+        if status:
+            return status
+        if timing is None or not temporary.is_file():
+            raise ValueError('solver did not publish the final timing and cover')
+        os.link(str(temporary), str(dst))
+    directory = Path(plan['directory'])
+    directory.mkdir(parents=True, exist_ok=True)
+    record = dict(shape=plan['shape'], level=level, nodes=nodes, cores=cores, wall_ns=wall, pi_ns=int(timing[0] * 1e9),
+                  solver_ns=int(timing[1] * 1e9), cover_sha256=digest(dst),
+                  input_sha256=plan['source_hash'], job=os.getenv('SLURM_JOB_ID'))
+    with tempfile.NamedTemporaryFile(mode='w', dir=directory, delete=False) as f:
+        json.dump(record, f)
+    os.replace(f.name, f.name + '.json')
+    return 0
+
+
+def positive(text):
+    n = int(text)
+    if n < 1:
+        raise argparse.ArgumentTypeError('expected a positive integer')
+    return n
+
+
+def main():
+    if len(sys.argv) == 3 and sys.argv[1] == '--execute':
+        return run_job(json.loads(sys.argv[2]))
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('source', type=Path)
+    ap.add_argument('destination', type=Path)
+    ap.add_argument('--binary', type=Path, default=Path(__file__).resolve().with_name('ccubes'))
+    ap.add_argument('--partition', required=True)
+    ap.add_argument('--constraint', help='hardware feature or features joined by &')
+    ap.add_argument('--account')
+    ap.add_argument('--time', help='Slurm wall-time limit')
+    ap.add_argument('--mpi', help='srun MPI plugin, for example pmix_v5')
+    ap.add_argument('--max-nodes', type=positive)
+    ap.add_argument('--nodes', type=positive, help='override the requested node count')
+    ap.add_argument('--threads', type=positive, help='fix threads per rank and use all requested ranks')
+    ap.add_argument('--solver', choices=['hybrid', 'gurobi'], default='hybrid')
+    ap.add_argument('--effort', type=int, choices=[0, 1, 2], default=0)
+    ap.add_argument('--history', type=Path, default=Path.home() / '.cache' / 'ccubes' / 'slurm')
+    ap.add_argument('--dry-run', action='store_true')
+    args = ap.parse_args()
+    src, dst, binary = (p.resolve() for p in (args.source, args.destination, args.binary))
+    if dst.exists() or not dst.parent.is_dir():
+        ap.error('choose a new destination in an existing directory')
+    count, capacity, machine = topology(args)
+    limit = min(count, args.max_nodes or count)
+    cores = args.threads or capacity
+    if cores > capacity or (args.nodes and args.nodes > limit):
+        ap.error('requested allocation exceeds the available topology or ceiling')
+    flags = ['--route', 'ordinary', '--deterministic', '--solver', args.solver,
+             '--effort', str(args.effort)]
+    if '--pi-generator' in subprocess.check_output([str(binary), '--help'], universal_newlines=True):
+        flags += ['--pi-generator', 'projection']
+    flags += ['--threads', str(cores) if args.threads else 'auto']
+    binary_hash = digest(binary)
+    shape = input_class(src)
+    key = [machine, args.mpi, cores, binary_hash, flags]
+    directory = args.history.resolve() / hashlib.sha256(json.dumps(key).encode()).hexdigest()
+    samples = cached_samples(directory, limit, shape)
+    # If even eliminating PI search would save less than the measured launch
+    # overhead, keep the small allocation. Never create an extra calibration job.
+    one = samples.get(1, [])
+    if len(one) == 3 and all(s['pi_ns'] <= s['wall_ns'] - s['solver_ns'] for s in one):
+        auto_limit = 1
+    else:
+        auto_limit = limit
+    history = ''.join(f"{n} {s['wall_ns']}\n" for n in sorted(samples) if n <= auto_limit
+                      for s in samples[n])
+    requested = int(subprocess.check_output([str(binary), '--systematic-plan-nodes', str(auto_limit)],
+                                            input=history, universal_newlines=True))
+    nodes = args.nodes or requested
+    plan = dict(shape=shape, nodes=nodes, cores=cores, flags=flags, mpi=args.mpi, binary=str(binary),
+                binary_hash=binary_hash, source=str(src), source_hash=digest(src),
+                destination=str(dst), directory=str(directory))
+    cmd = ['sbatch', '--parsable', '--partition', args.partition, '--nodes', str(nodes),
+           '--ntasks', str(nodes), '--ntasks-per-node=1', '--cpus-per-task', str(cores),
+           '--hint=nomultithread']
+    for option in ('account', 'constraint', 'time'):
+        if getattr(args, option):
+            cmd += ['--' + option, getattr(args, option)]
+    print(f"{nodes} node(s), {cores} CPU(s) per rank; comparable timings " +
+          str({n: len(rows) for n, rows in samples.items()}), flush=True)
+    if args.dry_run:
+        print(' '.join(map(shlex.quote, cmd)))
+        return 0
+    worker = [sys.executable, str(Path(__file__).resolve()), '--execute', json.dumps(plan)]
+    script = '#!/bin/sh\nexec ' + ' '.join(map(shlex.quote, worker)) + '\n'
+    print('Slurm job ' + subprocess.check_output(cmd, input=script, universal_newlines=True).strip())
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        sys.exit(str(error))

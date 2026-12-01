@@ -33,3 +33,5 @@ AGENTS.md
 /scripts/
 /tests/
 __pycache__/
+
+!/ccubes-slurm

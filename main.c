@@ -461,6 +461,35 @@ static void pi_search_range_worker(
     ctx->worker_next_tasks[worker_id] = task;
 }
 
+#include "projection_resources.h"
+
+static bool projection_local_search(PIWorkerContext *ctx, uint64_t first,
+                                    uint64_t end, int threads, bool automatic,
+                                    ProjectionResources *policy) {
+    if (!automatic || threads == 1)
+        return ccubes_parallel_for(first, end, threads, true, pi_search_range_worker, ctx);
+    projection_begin(policy, threads, 1);
+    while (first < end) {
+        projection_choose(policy, threads, 1);
+        uint64_t count = projection_block(policy, end - first);
+        if (ctx->checkpoint_deadline_sec > 0.0)
+            for (int t = 0; t < threads; ++t) ctx->worker_next_tasks[t] = UINT64_MAX;
+        uint64_t started = ccubes_monotonic_nanoseconds();
+        if (!ccubes_parallel_for(first, first + count, policy->threads, true,
+                                 pi_search_range_worker, ctx)) return false;
+        if (atomic_load(ctx->time_up)) return true;
+        uint64_t elapsed = ccubes_monotonic_nanoseconds() - started;
+        DBG_INFO_BLOCK {
+            fprintf(debug_out, "CCUBES_PI_RESOURCES level=%d ranks=1 threads=%d "
+                    "tasks=%llu ns=%llu\n", ctx->k, policy->threads,
+                    (unsigned long long)count, (unsigned long long)elapsed);
+        }
+        projection_observe(policy, count, elapsed);
+        first += count;
+    }
+    return true;
+}
+
 #if defined(CCUBES_SYSTEMATIC_MPI) && defined(CCUBES_DISCOVERY_MPI)
 #error Build the systematic and discovery MPI prototypes separately
 #endif
@@ -2211,6 +2240,7 @@ int main(int argc, char *argv[])
     // int last_index[ON_minterms]; // descending order
 
     int available_threads = ccubes_default_thread_count();
+    if (options.adaptive_projection) available_threads = projection_thread_limit(available_threads);
     if (THREADS_FORCED) {
         if (THREADS < 1) THREADS = 1;
         if (THREADS > available_threads) THREADS = available_threads;
@@ -2570,6 +2600,7 @@ int main(int argc, char *argv[])
 
     double scp_time = 0.0, k_scp_time = 0.0, pi_generation_time = 0.0;
     double k_pi_generation_time = 0.0;
+    ProjectionResources projection_policy = {0};
     double next_periodic_checkpoint_sec = CHECKPOINT_INTERVAL_SEC;
     bool continuing_level = false;
     double certification_enumeration_wall_time = 0.0;
@@ -2906,7 +2937,8 @@ int main(int argc, char *argv[])
             bool generated;
 #ifdef CCUBES_SYSTEMATIC_MPI
             if (systematic_projection) {
-                systematic_frontier = systematic_dispatch(&pi_ctx, level_start, start_task, maxtasks, THREADS);
+                systematic_frontier = systematic_dispatch(&pi_ctx, level_start, start_task,
+                    maxtasks, THREADS, options.adaptive_projection, &projection_policy);
                 /* An early proof can discard the unfinished level for all
                    still-active outputs without changing sharing mid-level. */
                 if (systematic_frontier < maxtasks && !atomic_load(&time_up)) {
@@ -2916,14 +2948,8 @@ int main(int argc, char *argv[])
                 generated = true;
             } else
 #endif
-            generated = ccubes_parallel_for(
-                start_task,
-                maxtasks,
-                THREADS,
-                true,
-                pi_search_range_worker,
-                &pi_ctx
-            );
+            generated = projection_local_search(&pi_ctx, start_task, maxtasks,
+                                                THREADS, options.adaptive_projection, &projection_policy);
             if (!generated) {
                 fprintf(stderr, "Error: failed to start workers for PI search\n");
                 destroy_pi_coverage_indices(coverage_indices, noutputs);
@@ -4221,6 +4247,12 @@ int main(int argc, char *argv[])
 
 #ifdef CCUBES_SYSTEMATIC_MPI
 int main(int argc, char *argv[]) {
+    if (argc == 3 && !strcmp(argv[1], "--systematic-plan-nodes"))
+        return systematic_plan_nodes(argv[2]);
+    if (argc == 2 && !strcmp(argv[1], "--help")) {
+        cli_help(stdout);
+        return 0;
+    }
     int provided;
     MPI_Init_thread(&argc, &argv, MPI_THREAD_FUNNELED, &provided);
     MPI_Comm_rank(MPI_COMM_WORLD, &systematic_rank);

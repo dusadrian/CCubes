@@ -248,3 +248,18 @@ Use `--log-file FILE` to append diagnostics from either route. It defaults to in
 ## Verification
 
 The ordinary and IPC regression suites are maintained locally in the CCubesIPC development workspace.
+
+## Automatic resources for systematic projection
+
+Run `./ccubes --route ordinary --threads auto input.pla cover.pla` to choose a projection team on the current machine. Each trial searches a fresh block and retains its results. The selector compares median time per combination, including dispatch, across progressively larger teams. During long levels it measures larger blocks again as chart growth changes throughput. It requires a 10% improvement to keep a larger team. With a systematic MPI build it also tries different numbers of active ranks within the allocation. All allocated ranks still participate in level synchronization and chart exchange. Use `--debug 1` to log the requested ranks, threads, block sizes and elapsed times. A fixed positive thread count uses the specified team up to the process limit. Omission and `--threads 0` use the existing available-core setting. IPC recovery, MMCS generation and the covering solver have their own worker policies.
+
+The optional Slurm launcher uses Python 3.6 or later and a systematic MPI executable on a shared filesystem. Build with `make ccubes CC=mpicc FP_FLAGS=-DCCUBES_SYSTEMATIC_MPI`. Load the compiler and MPI environment appropriate for both login and compute nodes. This command previews an e0 submission on CARC.
+
+```sh
+./ccubes-slurm --partition main --constraint epyc-7513 --account fiss_2010 \
+  --mpi pmix_v5 --max-nodes 16 --time 01:00:00 --dry-run input.pla cover.pla
+```
+
+Omit `--dry-run` to submit. The launcher reports Slurm's job ID. It selects a homogeneous node family, requests one process per node, and enables automatic projection within that allocation. Use `--nodes N --threads T` to reproduce a fixed configuration. The default solver is hybrid at effort zero. Use `--solver gurobi` for exact chart selection with a licensed build.
+
+On a new machine or unfamiliar workload, the launcher requests one node. Completed runs save timings under `~/.cache/ccubes/slurm` (override with `--history`). The next comparable submissions try more nodes after three samples at the current count. Very short PI searches stay on one node when search takes less time than launch overhead on all three baseline runs. The comparison uses whole-step wall time, including launch, chart collection and covering. Hardware, executable, solver and thread settings partition the history. Nearby PLA dimensions and care densities can share observations, adjusting the PI component by rows, outputs and the number of combinations at the deepest observed level. This is an estimate for a new input. It excludes queue wait. Concurrent submissions can choose the same allocation before the first finishes.
