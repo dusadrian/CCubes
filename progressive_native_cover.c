@@ -4157,109 +4157,52 @@ native_search_finished:
      * cannot desynchronize a saved pool from its incumbent.
      */
     if (result->solution && result->cardinality > 0) {
-        int literal_polish_mode = options->literal_polish_mode;
-        if (literal_polish_mode != 0) {
-            const size_t values =
-                (size_t)ninputs * (size_t)result->cardinality;
-            int *restore = (int *)malloc(values * sizeof(int));
-            if (!restore) {
-                status = PROGRESSIVE_COVER_OUT_OF_MEMORY;
-                goto cleanup;
-            }
-            memcpy(restore, result->solution, values * sizeof(int));
-            ProgressiveLiteralPolishStats polish;
-            const uint64_t polish_memory_budget =
-                options->memory_budget_bytes / 100u *
-                    (uint64_t)options->worker_memory_percent +
-                options->memory_budget_bytes % 100u *
-                    (uint64_t)options->worker_memory_percent / 100u;
-            /*
-             * The literal polish is the final quality tail after the
-             * search loop has already stopped, so it receives its own
-             * optional wall allowance rather than the exhausted round
-             * deadline. Zero (the default) leaves it unlimited, which
-             * preserves the established behavior; a positive value keeps
-             * the partial literal reductions of every fully completed
-             * pass when the allowance expires.
-             */
-            uint64_t polish_deadline = 0;
-            int polish_pass_cap = literal_polish_mode == 1 ? 1 : 4;
-            double polish_yield_gate =
-                literal_polish_mode == 3 ? 0.0 : 0.25;
-            const char *polish_deadline_setting = ccubes_option(OPTION_PROGRESSIVE_LITERAL_POLISH_DEADLINE_SECONDS);
-            if (polish_deadline_setting && *polish_deadline_setting) {
-                char *end = NULL;
-                double allowance = strtod(
-                    polish_deadline_setting,
-                    &end
-                );
-                if (
-                    end &&
-                    *end == '\0' &&
-                    isfinite(allowance) &&
-                    allowance > 0.0
-                ) {
-                    polish_deadline = native_deadline_after_seconds(
-                        native_monotonic_nanoseconds(),
-                        allowance
-                    );
-                }
-            }
-            const bool polished = progressive_literal_polish(
-                &prepared,
-                result->cardinality,
-                result->solution,
-                options->requested_threads,
-                PROGRESSIVE_NATIVE_LITERAL_POLISH_NODES,
-                polish_memory_budget,
-                polish_deadline,
-                polish_pass_cap,
-                polish_yield_gate,
-                &polish
+        ProgressiveLiteralPolishStats polish;
+        const uint64_t polish_memory_budget =
+            options->memory_budget_bytes / 100u *
+                (uint64_t)options->worker_memory_percent +
+            options->memory_budget_bytes % 100u *
+                (uint64_t)options->worker_memory_percent / 100u;
+        const bool valid = progressive_literal_polish(
+            &prepared,
+            result->cardinality,
+            result->solution,
+            options->requested_threads,
+            PROGRESSIVE_NATIVE_LITERAL_POLISH_NODES,
+            polish_memory_budget,
+            &polish
+        );
+        if (!valid) {
+            /* The polisher restores the validated incumbent on failure. */
+            polish.literals_before = native_solution_literal_count(
+                ninputs, result->cardinality, result->solution
             );
-            const bool valid =
-                polished &&
-                progressive_solution_is_valid_prepared(
-                    &prepared,
-                    result->cardinality,
-                    result->solution
-                );
-            if (!valid) {
-                memcpy(result->solution, restore, values * sizeof(int));
-                polish.cubes_reduced = 0;
-                polish.literals_after = polish.literals_before;
-            }
-            free(restore);
-            fprintf(
-                stderr,
-                "CCUBES_PROGRESSIVE_LITERAL_POLISH status=%s policy=%d "
-                "pass_cap=%d yield_gate=%.6g passes=%d "
-                "examined=%d reduced=%d proposals=%d stale=%d "
-                "threads=%d literals=%d->%d nodes=%llu "
-                "node_limit_reached=%s active_lists=%s deadline=%s "
-                "allocated_bytes=%llu active_list_bytes=%llu "
-                "seconds=%.6f\n",
-                valid ? "applied" : "rejected",
-                literal_polish_mode,
-                polish_pass_cap,
-                polish_yield_gate,
-                polish.passes,
-                polish.cubes_examined,
-                polish.cubes_reduced,
-                polish.proposals,
-                polish.stale_proposals,
-                polish.threads_used,
-                polish.literals_before,
-                polish.literals_after,
-                (unsigned long long)polish.search_nodes,
-                polish.node_limit_reached ? "yes" : "no",
-                polish.active_lists_used ? "yes" : "no",
-                polish.deadline_reached ? "yes" : "no",
-                (unsigned long long)polish.allocated_bytes,
-                (unsigned long long)polish.active_list_bytes,
-                polish.seconds
-            );
+            polish.literals_after = polish.literals_before;
         }
+        fprintf(
+            stderr,
+            "CCUBES_PROGRESSIVE_LITERAL_POLISH status=%s passes=%d "
+            "examined=%d reduced=%d proposals=%d stale=%d "
+            "threads=%d literals=%d->%d nodes=%llu "
+            "node_limit_reached=%s active_lists=%s "
+            "allocated_bytes=%llu active_list_bytes=%llu "
+            "seconds=%.6f\n",
+            valid ? "applied" : "rejected",
+            polish.passes,
+            polish.cubes_examined,
+            polish.cubes_reduced,
+            polish.proposals,
+            polish.stale_proposals,
+            polish.threads_used,
+            polish.literals_before,
+            polish.literals_after,
+            (unsigned long long)polish.search_nodes,
+            polish.node_limit_reached ? "yes" : "no",
+            polish.active_lists_used ? "yes" : "no",
+            (unsigned long long)polish.allocated_bytes,
+            (unsigned long long)polish.active_list_bytes,
+            polish.seconds
+        );
     }
     status = result->resource_limited
         ? PROGRESSIVE_COVER_RESOURCE_LIMIT

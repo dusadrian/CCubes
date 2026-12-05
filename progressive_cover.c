@@ -122,8 +122,6 @@ void progressive_cover_options_default(
         .global_bound_time_limit_seconds = 0.0,
         .global_bound_active_rows = 512,
         .global_bound_rounds = 5,
-        .literal_polish_mode = 1,
-        .literal_polish_mode_explicit = false,
 
         .column_pool_input_path = NULL,
         .column_pool_output_path = NULL,

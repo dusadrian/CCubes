@@ -900,8 +900,6 @@ int main(int argc, char *argv[])
 #else
     const bool systematic_projection = false;
 #endif
-    int PROGRESSIVE_LITERAL_POLISH_MODE = options.literal_polish;
-    bool PROGRESSIVE_LITERAL_POLISH_MODE_EXPLICIT = options.literal_polish_explicit;
     char *SRC_FILE = options.source;
     char *DST_FILE = options.destination;
     // resume timing bases
@@ -1245,8 +1243,7 @@ int main(int argc, char *argv[])
         );
     }
 
-    if (!PROGRESSIVE_COVER && (ccubes_options_require_ipc() ||
-        PROGRESSIVE_LITERAL_POLISH_MODE_EXPLICIT)) {
+    if (!PROGRESSIVE_COVER && ccubes_options_require_ipc()) {
         fprintf(stderr, "Error: IPC settings require the IPC route; use --route ipc.\n");
         free(nofvalues);
         free(chk_stop_counter);
@@ -1497,10 +1494,6 @@ int main(int argc, char *argv[])
             progressive_global_bound_active_rows;
         progressive_options.global_bound_rounds =
             progressive_global_bound_rounds;
-        progressive_options.literal_polish_mode =
-            PROGRESSIVE_LITERAL_POLISH_MODE;
-        progressive_options.literal_polish_mode_explicit =
-            PROGRESSIVE_LITERAL_POLISH_MODE_EXPLICIT;
 
         progressive_options.column_pool_input_path =
             column_pool_input_path;

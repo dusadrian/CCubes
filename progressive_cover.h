@@ -131,8 +131,6 @@ typedef struct {
     double global_bound_time_limit_seconds;
     int global_bound_active_rows;
     int global_bound_rounds;
-    int literal_polish_mode;
-    bool literal_polish_mode_explicit;
 
     const char *column_pool_input_path;
     const char *column_pool_output_path;

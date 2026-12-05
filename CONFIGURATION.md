@@ -71,7 +71,7 @@ The individual stage time and work limits require stage timing. The combined wor
 
 Ordinary solving remains the default. Use `--route ipc` to select the native solver or `--route auto` for automatic selection. The legacy route value `e0` means ordinary, and `--progressive-cover` selects IPC. IPC-only resource, pool, and finishing options require a run routed to IPC.
 
-`--ipc-time-target` sets the soft search target per output. The terminal reserve comes out of the base target. Exact pricing extends the target, and post-search global-bound calculation and literal polishing have separate allowances. Use `--memory-mb` for the native memory budget and `--log-file` for either route. The [complete argument reference](README.md#complete-argument-reference) lists the supported controls. Older experiment settings remain documented with their original development revisions.
+`--ipc-time-target` sets the soft search target per output. The terminal reserve comes out of the base target. Exact pricing extends the target. The optional global-bound stage has its own allowance. Literal polishing follows the search and uses the yield-based stopping rule. Use `--memory-mb` for the native memory budget and `--log-file` for either route. The [complete argument reference](README.md#complete-argument-reference) lists the supported controls. Older experiment settings remain documented with their original development revisions.
 
 ## Build and dependency settings retained
 

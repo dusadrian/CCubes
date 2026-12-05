@@ -127,13 +127,11 @@ Arguments with values accept either `--name VALUE` or `--name=VALUE`. A dash in 
 | `--log-file` | File path | Append run diagnostics and solver logs for any backend and output count; defaults to debug level `1` unless `--debug` is supplied. |
 | `--help` | — | Print usage and the complete argument list, then exit. |
 | `--progressive-cover` | — | Select IPC; equivalent to `--route ipc`. |
-| `--ipc-fast` | — | Select fast IPC. Recovery stops at the verified lower bound for the current pool and ends an ordinary retry loop after one round that fails to reduce the best number of uncovered rows. Exact pricing and final literal polishing default to off. No per-output time target is required. |
+| `--ipc-fast` | — | Select fast IPC. Recovery stops at the verified lower bound for the current pool and ends an ordinary retry loop after one round that fails to reduce the best number of uncovered rows. Native IPC automatically polishes literals with early stopping. Exact pricing defaults to off. No per-output time target is required. |
 | `--route` | `auto`, `ordinary`, `ipc` | Select the minimization pipeline; default `ordinary`. The legacy value `e0` means `ordinary`. |
-| `--literal-polish` | `0`, `1`, `2`, `3` | IPC finishing: off, one pass (default), yield-gated passes, or four passes. |
 | `--pool-input` | File path | Load a validated single-output IPC pool and continue normal minimization. |
 | `--pool-output` | File path | Save the validated single-output IPC pool. |
 | `--global-bound-time-limit` | Nonnegative seconds | Optional IPC global-bound budget; `0` disables. |
-| `--literal-polish-time-limit` | Nonnegative seconds | Separate allowance for final IPC literal polishing; `0` means unlimited. |
 | `--ipc-master` | `native` | Select the native IPC restricted master (default). |
 | `--memory-mb` | Positive integer | IPC process memory envelope in MiB. |
 | `--ipc-exact-pricing` | `0`, `1` | Search for additional cubes with exact pricing, including re-pricing neighbourhoods when full-table pricing stalls. Default `1`. Exact pricing gets additional time beyond the IPC target. |
@@ -218,7 +216,9 @@ Run `make test` in the CCubesIPC development workspace with the local test files
 
 Use `--route ipc` for the native incremental prime-cover solver. It handles constant outputs directly and solves and merges supported outputs independently. With `--route auto`, eligible wide or dense inputs can select IPC. Ordinary-only requests such as checkpoints, certification, pooling, and an explicit Gurobi solver keep the ordinary route when automatic routing is selected. The `CCUBES_ROUTE` line records the choice and reason.
 
-IPC defaults to the native master at effort zero with greedy and exact pricing, native repair, bounded recovery, and one final literal-polish pass. It runs without Gurobi. The ordinary route retains its optional Gurobi solver and falls back to the hybrid solver if Gurobi support was not built in. The IPC target is soft. Exact pricing extends the target, and optional global-bound calculation and final literal polishing use separate allowances. On a single-output run, the solver can publish validated incumbents atomically as it progresses.
+IPC defaults to the native master at effort zero with greedy and exact pricing, native repair, bounded recovery, and automatic literal polishing. It runs without Gurobi. The ordinary route retains its optional Gurobi solver and falls back to the hybrid solver if Gurobi support was not built in. The IPC target is soft. Exact pricing extends the target. The optional global-bound stage has its own allowance. On a single-output run, the solver can publish validated incumbents atomically as it progresses.
+
+Native IPC, including `--ipc-fast`, preserves cube count and stops polishing after a pass shortens no cubes, or when a later pass shortens fewer than one quarter as many cubes as the preceding pass. At most four passes run. Existing commands should omit both `--literal-polish` and `--literal-polish-time-limit` and their values.
 
 `--threads` is an upper limit, further limited by the CPUs available to the
 process. Linux affinity restrictions are respected. Pass the allocation size

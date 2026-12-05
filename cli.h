@@ -51,8 +51,6 @@ typedef struct {
     bool progressive_cover;
     bool ipc_fast;
     const char *route;
-    int literal_polish;
-    bool literal_polish_explicit;
 } CliOptions;
 
 /* Returns 0 on success, 1 for help, -1 for an error (written to err). */

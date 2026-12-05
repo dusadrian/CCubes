@@ -28,7 +28,6 @@ typedef struct {
     uint64_t active_list_bytes;
     bool node_limit_reached;
     bool active_lists_used;
-    bool deadline_reached;
     double seconds;
 } ProgressiveLiteralPolishStats;
 
@@ -59,11 +58,9 @@ typedef struct {
  * reduced when necessary; optional active-list scratch falls back to the exact
  * ordered scan when it does not fit. Zero disables active lists and leaves the
  * mandatory scratch uncapped for standalone callers.
- * `deadline_nanoseconds` is an optional monotonic wall deadline. It is
- * inspected between complete passes, never inside one: when it has expired,
- * the already-committed passes are kept, `deadline_reached` is set, and the
- * result remains valid — a bounded run therefore preserves partial literal
- * reductions instead of losing the whole polish tail.
+ * At most four passes run. A pass that shortens no cubes ends polishing.
+ * Later passes also stop when they shorten fewer than one quarter as many
+ * cubes as the preceding pass.
  * Returns false on allocation, worker-launch, or validation failure; in every
  * failure case `solution` is restored to its original value.
  */
@@ -74,9 +71,6 @@ bool progressive_literal_polish(
     int requested_threads,
     uint64_t node_limit,
     uint64_t memory_budget_bytes,
-    uint64_t deadline_nanoseconds,
-    int pass_cap,
-    double yield_gate,
     ProgressiveLiteralPolishStats *stats
 );
 

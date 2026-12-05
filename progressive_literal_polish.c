@@ -8,7 +8,6 @@
 
 #include "progressive_literal_polish.h"
 
-#include <math.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,7 +16,8 @@
 #include "ccubes_threads.h"
 #include "progressive_validation.h"
 
-#define POLISH_MAX_PASSES 6
+#define POLISH_MAX_PASSES 4
+#define POLISH_MIN_RELATIVE_YIELD 0.25
 
 static uint64_t low_bits_mask(int count) {
     if (count <= 0) return 0;
@@ -31,13 +31,6 @@ static int popcount_words(const uint64_t *bits, int words) {
         total += __builtin_popcountll(bits[word]);
     }
     return total;
-}
-
-static uint64_t polish_monotonic_nanoseconds(void) {
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    return (uint64_t)now.tv_sec * UINT64_C(1000000000) +
-        (uint64_t)now.tv_nsec;
 }
 
 static double polish_monotonic_seconds(void) {
@@ -520,9 +513,6 @@ bool progressive_literal_polish(
     int requested_threads,
     uint64_t node_limit,
     uint64_t memory_budget_bytes,
-    uint64_t deadline_nanoseconds,
-    int pass_cap,
-    double yield_gate,
     ProgressiveLiteralPolishStats *stats
 ) {
     if (stats) memset(stats, 0, sizeof(*stats));
@@ -821,33 +811,9 @@ bool progressive_literal_polish(
     int stale = 0;
     uint64_t nodes = 0;
     bool limit_reached = false;
-    bool changed = true;
-    /*
-     * Runtime polish budgets. The pass cap bounds how many complete
-     * passes run. The yield gate stops once a pass's accepted reduction
-     * falls below the given fraction of the previous pass's reduction,
-     * which cuts the long diminishing-return tail.
-     */
-    if (pass_cap < 1 || pass_cap > POLISH_MAX_PASSES) {
-        pass_cap = POLISH_MAX_PASSES;
-    }
-    if (!isfinite(yield_gate) || yield_gate < 0.0) yield_gate = 0.25;
-    int reduced_before_pass = 0;
     int previous_pass_reduced = 0;
-    while (changed && passes < pass_cap) {
-        reduced_before_pass = reduced;
-        /*
-         * Inspect the deadline only between complete passes: every
-         * committed proposal remains validated, so stopping here keeps
-         * the partial literal reductions of the finished passes.
-         */
-        if (
-            deadline_nanoseconds > 0 &&
-            polish_monotonic_nanoseconds() >= deadline_nanoseconds
-        ) {
-            break;
-        }
-        changed = false;
+    while (passes < POLISH_MAX_PASSES) {
+        const int reduced_before_pass = reduced;
         passes++;
         memset(proposal_valid, 0, (size_t)cardinality);
         memset(proposal_limited, 0, (size_t)cardinality);
@@ -962,7 +928,6 @@ bool progressive_literal_polish(
                 ] = new_pattern[input];
             }
             reduced++;
-            changed = true;
         }
 
         if (!progressive_solution_is_valid_prepared(
@@ -974,19 +939,12 @@ bool progressive_literal_polish(
             goto failed;
         }
 
-        {
-            const int pass_reduced = reduced - reduced_before_pass;
-            if (
-                yield_gate > 0.0 &&
-                passes >= 2 &&
-                previous_pass_reduced > 0 &&
-                (double)pass_reduced <
-                    yield_gate * (double)previous_pass_reduced
-            ) {
-                break;
-            }
-            previous_pass_reduced = pass_reduced;
+        const int pass_reduced = reduced - reduced_before_pass;
+        if (pass_reduced == 0 ||
+            pass_reduced < POLISH_MIN_RELATIVE_YIELD * previous_pass_reduced) {
+            break;
         }
+        previous_pass_reduced = pass_reduced;
     }
 
     int literals_after = 0;
@@ -1007,9 +965,6 @@ bool progressive_literal_polish(
             (uint64_t)base_allocated_bytes + (uint64_t)active_list_bytes;
         stats->active_list_bytes = (uint64_t)active_list_bytes;
         stats->node_limit_reached = limit_reached;
-        stats->deadline_reached =
-            deadline_nanoseconds > 0 &&
-            polish_monotonic_nanoseconds() >= deadline_nanoseconds;
         stats->active_lists_used = use_active_lists;
         stats->seconds = polish_monotonic_seconds() - started;
     }
