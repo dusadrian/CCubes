@@ -1,6 +1,7 @@
 /* Included only in the experimental MPI build. Rank zero prepares each batch
  * and owns the master. Ranks construct disjoint slots of the batch. */
 #include <mpi.h>
+#include "ipc_fallback_mpi.h"
 #include <stdio.h>
 
 typedef struct {
@@ -107,12 +108,29 @@ void ccubes_mpi_exact_start(void) {
     greedy_mpi_bcast(&marker, 1, sizeof(marker));
 }
 
+#ifdef HAVE_PTHREAD
+/* Only rank zero's main thread can issue commands to the follower loop. */
+static _Thread_local int fallback_ranks;
+int ccubes_mpi_fallback_ranks(void) { return fallback_ranks; }
+
+void ccubes_mpi_fallback_start(void) {
+    GreedyMPIWork marker = {.candidates = -2};
+    greedy_mpi_bcast(&marker, 1, sizeof(marker));
+}
+#endif
+
 static void greedy_mpi_follow(int rank, int size) {
     ProgressiveGreedyPriceWorkspace workspace = {0};
     for (;;) {
         GreedyMPIWork job;
         greedy_mpi_bcast(&job, 1, sizeof(job));
         if (!job.candidates) break;
+#ifdef HAVE_PTHREAD
+        if (job.candidates == -2) {
+            ccubes_mpi_fallback_follow();
+            continue;
+        }
+#endif
         if (job.candidates == -1) {
             ccubes_mpi_exact_follow();
             continue;
@@ -213,6 +231,9 @@ int main(int argc, char **argv) {
     greedy_mpi_require(size >= 1 && provided >= MPI_THREAD_FUNNELED);
     int status = 0;
     if (rank == 0) {
+#ifdef HAVE_PTHREAD
+        fallback_ranks = size;
+#endif
         status = ccubes_mpi_main(argc, argv);
         if (size > 1) {
             GreedyMPIWork stop = {0};

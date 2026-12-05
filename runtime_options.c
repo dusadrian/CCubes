@@ -15,7 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef enum { INTEGER, NUMBER, PATH, CHOICE } ValueKind;
+typedef enum { INTEGER, AUTO_INTEGER, NUMBER, PATH, CHOICE } ValueKind;
 typedef struct {
     RuntimeOption key;
     const char *name;
@@ -57,11 +57,12 @@ static bool valid(const OptionDefinition *d, const char *value) {
     if (!value || !*value) return false;
     if (d->kind == PATH) return true;
     if (d->kind == CHOICE) return choice_valid(value, d->choices);
+    if (d->kind == AUTO_INTEGER && !strcmp(value, "auto")) return true;
     if (!isdigit((unsigned char)*value) && *value != '.') return false;
     char *end = NULL;
     errno = 0;
     double number;
-    if (d->kind == INTEGER) number = (double)strtol(value, &end, 10);
+    if (d->kind == INTEGER || d->kind == AUTO_INTEGER) number = (double)strtol(value, &end, 10);
     else number = strtod(value, &end);
     return !errno && end != value && !*end && isfinite(number) &&
         number >= d->minimum && number <= d->maximum;
@@ -85,6 +86,7 @@ int ccubes_options_parse(int argc, char *const argv[], int *index, FILE *err) {
         if (!valid(d, value)) {
             fprintf(err, "Invalid value for --%s: %s", d->name, value);
             if (d->choices) fprintf(err, " (expected %s)", d->choices);
+            else if (d->kind == AUTO_INTEGER) fprintf(err, " (expected auto or an integer from %.0f to %.0f)", d->minimum, d->maximum);
             else if (d->kind != PATH) fprintf(err, " (range %.8g to %.8g)", d->minimum, d->maximum);
             fputc('\n', err);
             return -1;

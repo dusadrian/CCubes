@@ -63,6 +63,8 @@ The destination .pla file is optional. If not specified, the result uses the inp
 
 For IPC, build with `make ccubes CC=mpicc FP_FLAGS=-DCCUBES_DISCOVERY_MPI`. Run one process per node, for example `mpirun -np 2 ./ccubes --route ipc --threads 64 input.pla result.pla`. The coordinator distributes untimed greedy candidate construction and the roots of exact pricing searches. It merges the candidate batches, solves the cover and runs local recovery. Each process uses its own thread and worker-memory allowance. A timed search can return a different feasible cover with a different number of nodes.
 
+In the pthread-enabled MPI build, ranks also share branches of the ordinary native IPC fallback. Each rank can give its branches to local workers. The native master shares one node allowance across ranks, local workers, targets and portfolio profiles. Warm search also draws from that allowance. With `--ipc-effort 1` the starting allowance is 400,000 visits. Use `--ipc-fallback-nodes 400000` to keep it fixed. The coordinator validates a returned cover and records an incomplete search when a limit interrupts exploration. The `CCUBES_MPI_FALLBACK` log gives the target, participating ranks and workers, remaining allowance, visits and outcome.
+
 ## Distributed systematic search
 
 Build with an MPI compiler wrapper and run one process per node. Give each process the cores assigned on that node. The coordinator gathers each completed generation level, solves its output charts and writes the PLA. All processes must read the same input and checkpoint files.
@@ -133,6 +135,7 @@ Arguments with values accept either `--name VALUE` or `--name=VALUE`. A dash in 
 | `--ipc-master` | `native` | Select the native IPC restricted master (default). |
 | `--memory-mb` | Positive integer | IPC process memory envelope in MiB. |
 | `--ipc-exact-pricing` | `0`, `1` | Search for additional cubes with exact pricing, including re-pricing neighbourhoods when full-table pricing stalls. Default `1`. Exact pricing gets additional time beyond the IPC target. |
+| `--ipc-fallback-nodes` | `auto` or a positive integer | Shared bounded-finish allowance per native IPC master solve. The default adapts to measured parallel throughput. |
 | `--ipc-effort` | `0`, `1`, `2` | Native IPC master effort; default `0`. |
 | `--profile-pricing` | `0`, `1` | IPC pricing telemetry; default off (`0`). |
 | `--ipc-time-target` | Nonnegative seconds | Soft per-output IPC wall target; `0` disables. Finishing work can exceed the target. |

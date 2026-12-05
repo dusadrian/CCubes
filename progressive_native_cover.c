@@ -1205,7 +1205,7 @@ static ProgressiveCoverStatus solve_native_master_mode(
         "node_limit=%ld core_cap=%d "
         "initial_ub=%d final_ub=%d initial_target=%d "
         "initial_core=%d search_target=%d search_core=%d "
-        "forced=%d skipped_targets=%d searches=%d nodes=%ld "
+        "forced=%d skipped_targets=%d searches=%d nodes=%ld probe_nodes=%ld "
         "aborted=%d exhausted=%d improvements=%d proved=%s "
         "stop=%s seconds=%.9f\n",
         stats->polish_enabled ? "yes" : "no",
@@ -1221,6 +1221,7 @@ static ProgressiveCoverStatus solve_native_master_mode(
         stats->polish_skipped_targets,
         stats->polish_searches,
         stats->polish_nodes,
+        stats->polish_probe_nodes,
         stats->polish_aborted_searches,
         stats->polish_exhausted_searches,
         stats->polish_improvements,

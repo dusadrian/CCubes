@@ -107,6 +107,7 @@ typedef struct {
     int polish_skipped_targets;
     int polish_searches;
     long polish_nodes;
+    long polish_probe_nodes;
     long polish_extra_nodes;    /* Probe and additional team's nodes in adaptive e2. */
     int polish_workers;         /* Peak team size for the unpriced bounded search. */
     int polish_active_workers;  /* Peak number that searched nodes or found a cover. */

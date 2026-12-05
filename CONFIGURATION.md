@@ -43,6 +43,14 @@ The writer uses checkpoint version 11. The reader accepts versions 8 through 11.
 
 For the ordinary hybrid solver, effort 2 starts each smaller-cover search serially. For hard targets, one worker retains the original search order and node allowance while the others share a separate node allowance of the same size. Both allowances carry across successive targets within each profile. The team needs at least three workers and its size follows `--threads`, the remaining search budget, and worker scratch space. Equal-size pool enumeration runs separately. At debug level 1, `finish_nodes` and `finish_extra_nodes` report the work in the two allowances. `finish_workers` reports the largest team used and `finish_active_workers` counts workers that expanded a node or found a cover in a search. When multiple workers find valid covers, the first one accepted supplies the witness.
 
+## Native IPC fallback work
+
+The native master starts each solve with the effort preset (400,000 visits at effort 1). Use `--ipc-fallback-nodes N` to fix the total from 1 to 2,147,483,647. Warm search, calibration, local workers, MPI ranks and successive targets and profiles all spend from this same allowance.
+
+With `--ipc-fallback-nodes auto` (the default), a single worker keeps the preset. On an eligible parallel target with at least 8,192 visits left, one worker first searches with 1/32 of the remaining allowance. A witness or exhaustive result takes effect immediately. An unfinished sample counts toward the cap, and the team starts from the root. When the team consumes the rest of the allowance, the coordinator compares its visits per elapsed second, including setup and communication, with the serial traversal on that target.
+
+A measured gain of at least 25% allows the team to continue its current search. Its parallel node allowance scales by the square root of the measured speedup, up to eightfold. The coordinator checks elapsed time when granting more work and stops the extension after half the estimated time saving has been spent. These estimates depend on branch cost and scheduling. An interrupted search keeps the incumbent and leaves the smaller target open. The native polish log reports the effective cap, total visits and visits spent sampling.
+
 ## Systematic certification
 
 Use `--certify-systematic` to request a proof and `--certification-time-limit SECONDS` to choose how long certification may run for each output after minimization. The shared deadline covers validation, pricing, search, and proof checking. Weighted certification can use all the time left after pricing. SAT runs if a gap, time, and work allowance all remain after weighted certification. With separate stage clocks, weighted search and checking default to 10 seconds and the SAT fallback defaults to 2 seconds per output.

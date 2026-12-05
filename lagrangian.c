@@ -12,6 +12,7 @@
 #include "cover_validation.h"
 #include "polish_order.h"
 #include "ipc_chart_polish.h"
+#include "runtime_options.h"
 
 #include <stdatomic.h>
 #include <time.h>
@@ -19,6 +20,26 @@
 #include <pthread.h>
 #elif defined(HAVE_OPENMP) && defined(_WIN32)
 #include <windows.h>
+#endif
+
+#if defined(CCUBES_DISCOVERY_MPI) && defined(HAVE_PTHREAD)
+#define CCUBES_MPI_FALLBACK
+#include <mpi.h>
+#include <stdio.h>
+#include "ipc_fallback_mpi.h"
+
+typedef struct {
+    pthread_mutex_t mutex;
+    pthread_cond_t changed;
+    atomic_long credits;
+    bool waiting, finished, stop;
+    int rank, ranks, active_workers;
+} FallbackShare;
+
+/* Set only on the thread entering the distributed local solver. Its
+   PolishSearch copies carry the same credit account into the local team. */
+static _Thread_local FallbackShare *fallback_share;
+static bool fallback_take_credit(FallbackShare *share);
 #endif
 
 #define EPS 1e-12
@@ -131,6 +152,7 @@ void lagrangian_reset_stats(void) {
     lagr_last_stats.polish_skipped_targets = 0;
     lagr_last_stats.polish_searches = 0;
     lagr_last_stats.polish_nodes = 0;
+    lagr_last_stats.polish_probe_nodes = 0;
     lagr_last_stats.polish_extra_nodes = 0;
     lagr_last_stats.polish_workers = 0;
     lagr_last_stats.polish_active_workers = 0;
@@ -2495,6 +2517,35 @@ typedef struct {
     uint64_t w[POLISH_MASK_WORDS];
 } PolishMask;
 
+/* One coordinator owns this account. A local team accesses it under the
+   queue mutex; an MPI team accesses it only on the coordinator main thread. */
+typedef struct {
+    long sample_nodes, base_nodes, bonus_nodes, headroom;
+    uint64_t sample_ns, parallel_start, bonus_deadline;
+    bool evaluated;
+} IpcFallbackBudget;
+
+static long ipc_fallback_bonus(IpcFallbackBudget *budget, uint64_t now) {
+    if (budget->evaluated) return 0;
+    budget->evaluated = true;
+    if (!budget->sample_nodes || !budget->sample_ns || now <= budget->parallel_start) return 0;
+    double serial_ns = (double)budget->base_nodes / budget->sample_nodes * budget->sample_ns;
+    double elapsed = (double)(now - budget->parallel_start);
+    double speedup = serial_ns / elapsed;
+    /* Require a margin for variation in branch costs. At a fourfold
+       measured speedup, aim for twice the visits in half the serial time. */
+    if (speedup < 1.25) return 0;
+    double multiplier = fmin(8.0, sqrt(speedup));
+    budget->bonus_nodes = (long)fmin((multiplier - 1) * budget->base_nodes,
+                                     (double)budget->headroom);
+    /* Spend at most half the estimated saving on extra work, checking
+       the deadline when workers or ranks request more credit. */
+    double grace = (serial_ns - elapsed) / 2;
+    budget->bonus_deadline = grace >= (double)(UINT64_MAX - now) ?
+        UINT64_MAX : now + (uint64_t)grace;
+    return budget->bonus_nodes;
+}
+
 typedef struct {
     atomic_bool stop;             /* a cover was accepted or the deadline expired */
     atomic_int queued;
@@ -2505,6 +2556,7 @@ typedef struct {
 #else
     ccubes_mutex mutex;
 #endif
+    IpcFallbackBudget *budget;
     long remaining_nodes;        /* unreserved nodes, under the mutex */
     int reservations;
     int budget_waiters;
@@ -2525,6 +2577,10 @@ typedef struct {
 } PolishParallel;
 
 typedef struct PolishSearch {
+#ifdef CCUBES_MPI_FALLBACK
+    FallbackShare *share;
+    int shard, shards;
+#endif
     int rows;
     int **rowsCovered;
     int *rowsCoveredCount;
@@ -2561,6 +2617,7 @@ typedef struct PolishSearch {
     int team_workers;
     int active_workers;
     long extra_limit, extra_nodes;
+    IpcFallbackBudget *budget;
     atomic_bool *cancel;         /* shared decision for the ordered worker */
     int node_credit;              /* unused nodes in the worker's reservation, or -1 */
     PolishParallel *parallel;    /* shared budget and result for parallel decision search */
@@ -2651,6 +2708,9 @@ static bool polish_visit_node(PolishSearch *search) {
         ((search->nodes & 255L) == 0 && polish_deadline_reached(search)) ||
         search->nodes >= search->node_limit ||
         (search->parallel && !polish_claim_node(search))
+#ifdef CCUBES_MPI_FALLBACK
+        || (search->share && !fallback_take_credit(search->share))
+#endif
     ) {
         search->aborted = 1;
         return false;
@@ -2899,6 +2959,15 @@ static bool polish_claim_node(PolishSearch *search) {
         polish_queue_wait(parallel);
         --parallel->budget_waiters;
     }
+    if (parallel->budget) {
+        IpcFallbackBudget *budget = parallel->budget;
+        if (!parallel->remaining_nodes && !parallel->reservations && !budget->evaluated &&
+            !atomic_load_explicit(&parallel->stop, memory_order_relaxed)) {
+            parallel->remaining_nodes = ipc_fallback_bonus(budget, lagr_monotonic_nanoseconds());
+        }
+        if (budget->bonus_deadline && lagr_monotonic_nanoseconds() >= budget->bonus_deadline)
+            atomic_store_explicit(&parallel->stop, true, memory_order_relaxed);
+    }
     bool granted = parallel->remaining_nodes > 0 &&
         !atomic_load_explicit(&parallel->stop, memory_order_relaxed) &&
         !polish_deadline_reached(search);
@@ -3100,6 +3169,7 @@ static bool polish_parallel_branches(
     if (threads < 2 + ordered_workers) return false;
 
     PolishParallel parallel = {
+        .budget = search->budget,
         .remaining_nodes = preserve_order ? search->extra_limit : search->node_limit - search->nodes,
         .active = 1,
         .path_stride = path_stride,
@@ -3126,6 +3196,7 @@ static bool polish_parallel_branches(
         worker->cancel = primary ? &parallel.stop : NULL;
         worker->nodes = 0;
         worker->node_credit = -1;
+        if (search->budget) worker->node_limit = LONG_MAX; /* grants enforce the shared cap */
         if (primary) worker->node_limit -= search->nodes;
         else if (preserve_order) worker->node_limit = search->extra_limit;
         if (!polish_alloc_scratch(worker)) {
@@ -3209,6 +3280,30 @@ static bool polish_search_rec(
     int *candidates = search->cand_buf + (size_t)depth * (size_t)search->max_row_degree;
     for (int i = 0; i < count; ++i) candidates[i] = rank[i].col;
 
+#ifdef CCUBES_MPI_FALLBACK
+    if (search->shards > 1 && count > 0) {
+        /* All ranks in this group have the same prefix and candidate order.
+           Split wide nodes round-robin. At narrow nodes a smaller group
+           follows each child and continues splitting at the next decision. */
+        const int ranks = search->shards, rank = search->shard;
+        if (count < ranks) {
+            int branch = rank % count;
+            search->shard = rank / count;
+            search->shards = 1 + (ranks - 1 - branch) / count;
+            bool stop = polish_search_branch(search, depth, candidates[branch],
+                                             covered, covered_mask, row_start);
+            search->shard = rank;
+            search->shards = ranks;
+            return stop;
+        }
+        int owned = 0;
+        for (int64_t i = rank; i < count; i += ranks) candidates[owned++] = candidates[i];
+        count = owned;
+        search->shards = 1;
+        /* This node is the only child of each ancestor still shared with
+           another rank. After returning, those ancestors restore the shard. */
+    }
+#endif
     if (search->threads > 1 &&
         polish_parallel_branches(search, depth, covered, covered_mask, candidates, count, row_start)) {
         return search->found || search->aborted;
@@ -3248,7 +3343,8 @@ static int lagr_bounded_cover_search(
     long *nodes_out,
     uint64_t deadline_nanoseconds,
     int threads,
-    long extra_limit
+    long extra_limit,
+    IpcFallbackBudget *budget
 ) {
     if (aborted_out) *aborted_out = 0;
     if (nodes_out) *nodes_out = 0;
@@ -3286,6 +3382,12 @@ static int lagr_bounded_cover_search(
         : NULL;
 
     PolishSearch search = {
+        .budget = budget,
+#ifdef CCUBES_MPI_FALLBACK
+        .share = fallback_share,
+        .shard = fallback_share ? fallback_share->rank : 0,
+        .shards = fallback_share ? fallback_share->ranks : 1,
+#endif
         .rows = rows,
         .rowsCovered = rowsCovered,
         .rowsCoveredCount = rowsCoveredCount,
@@ -3368,7 +3470,16 @@ static int lagr_bounded_cover_search(
         search.threads = 1;
         if (probe) search.node_limit = POLISH_NODE_BATCH;
     }
+    /* Time just the traversal for the serial reference. The parallel
+       comparison includes its setup, rank communication and idle time. */
+    bool sample = budget && !budget->sample_nodes;
+    uint64_t start = sample ? lagr_monotonic_nanoseconds() : 0;
     polish_search_rec(&search, 0, covered, covered_mask, 0);
+    if (sample) {
+        budget->sample_nodes = search.nodes;
+        uint64_t end = lagr_monotonic_nanoseconds();
+        budget->sample_ns = end > start ? end - start : 0;
+    }
     if (probe && search.aborted && search.nodes == POLISH_NODE_BATCH &&
         !polish_deadline_reached(&search)) {
         search.aborted = 0;
@@ -3384,6 +3495,9 @@ static int lagr_bounded_cover_search(
     if (want == 1) {
         lagr_last_stats.polish_extra_nodes += search.extra_nodes;
         if (!search.active_workers && (search.nodes || search.found)) search.active_workers = 1;
+#ifdef CCUBES_MPI_FALLBACK
+        if (search.share) search.share->active_workers = search.active_workers;
+#endif
         if (search.team_workers > lagr_last_stats.polish_workers)
             lagr_last_stats.polish_workers = search.team_workers;
         if (search.active_workers > lagr_last_stats.polish_active_workers)
@@ -3553,6 +3667,26 @@ static int lagr_kcover_bound(
     return (in_s + k - 1) / k;
 }
 
+#ifdef CCUBES_MPI_FALLBACK
+#include "ipc_fallback_mpi_impl.h"
+#endif
+
+/* All native master profiles and targets debit the same account. Only the
+   first profile has a warm pricing basis. Others may share the fallback. */
+typedef struct {
+    const PIChartView *chart;
+    long limit, used;
+    uint64_t deadline;
+    bool automatic;
+} IpcFinishBudget;
+
+static IpcFinishBudget ipc_finish_budget(const PIChartView *chart, long effort_limit) {
+    const char *setting = ccubes_option(OPTION_PROGRESSIVE_FALLBACK_NODES);
+    bool automatic = !setting || !strcmp(setting, "auto");
+    return (IpcFinishBudget){.chart = chart, .automatic = automatic,
+        .limit = automatic ? effort_limit : strtol(setting, NULL, 10)};
+}
+
 static void lagr_bounded_finish(
     int rows,
     int cols,
@@ -3579,10 +3713,22 @@ static void lagr_bounded_finish(
     size_t warm_memory,
     unsigned warm_workers,
     int bounded_workers,
-    bool adaptive_finish
+    bool adaptive_finish,
+    IpcFinishBudget *shared
 ) {
     if (!solution || !solmin || *solmin <= 0) return;
 
+    bool distributed = false;
+#ifdef CCUBES_MPI_FALLBACK
+    distributed = shared && ccubes_mpi_fallback_ranks() > 1;
+#endif
+    bool can_scale = shared && shared->automatic && !shared->deadline &&
+        (distributed || bounded_workers > 1);
+    if (shared) {
+        lagr_last_stats.polish_node_limit = shared->limit;
+        if (shared->deadline && (!deadline_nanoseconds || shared->deadline < deadline_nanoseconds))
+            deadline_nanoseconds = shared->deadline;
+    }
     const uint64_t polish_started = lagr_monotonic_nanoseconds();
     lagr_last_stats.polish_initial_ub = *solmin;
     lagr_last_stats.polish_final_ub = *solmin;
@@ -3723,7 +3869,8 @@ static void lagr_bounded_finish(
             int aborted = 0;
             long visited_nodes = 0;
             long remaining_nodes = node_limit;
-            if (polish_chart || adaptive_finish) remaining_nodes -= lagr_last_stats.polish_nodes;
+            if (shared) remaining_nodes = shared->limit - shared->used;
+            else if (adaptive_finish) remaining_nodes -= lagr_last_stats.polish_nodes;
             const long extra_nodes = adaptive_finish ?
                 node_limit - lagr_last_stats.polish_extra_nodes : 0;
             if (remaining_nodes <= 0) {
@@ -3786,27 +3933,70 @@ static void lagr_bounded_finish(
             if (!decided && visited_nodes < remaining_nodes &&
                 (!deadline_nanoseconds || lagr_monotonic_nanoseconds() < deadline_nanoseconds)) {
                 long ordinary_nodes = 0;
-                n = lagr_bounded_cover_search(
-                    rows, cols,
-                    rowsCovered, rowsCoveredCount,
-                    core_covering, core_counts,
-                    ls_best, weights,
-                    NULL, /* adjacency already core-restricted */
-                    forced, forced_len,
-                    target,
-                    remaining_nodes - visited_nodes,
-                    1,
-                    one, &found_len_one,
-                    &aborted,
-                    &ordinary_nodes,
-                    deadline_nanoseconds,
-                    adaptive_finish && extra_nodes <= 0 ? 1 : bounded_workers,
-                    extra_nodes
-                );
+                long allowance = remaining_nodes - visited_nodes;
+                IpcFallbackBudget budget = {0};
+                IpcFallbackBudget *growth = NULL;
+                if (can_scale && allowance >= 32 * POLISH_NODE_BATCH &&
+                    (distributed || target - forced_len <= POLISH_PARALLEL_MAX_DEPTH)) {
+                    long sample = allowance / 32; /* at least one 256-node credit batch */
+                    n = lagr_bounded_cover_search(rows, cols, rowsCovered, rowsCoveredCount,
+                        core_covering, core_counts, ls_best, weights, NULL, forced, forced_len,
+                        target, sample, 1, one, &found_len_one, &aborted, &ordinary_nodes,
+                        deadline_nanoseconds, 1, 0, &budget);
+                    visited_nodes += ordinary_nodes;
+                    lagr_last_stats.polish_probe_nodes += ordinary_nodes;
+                    allowance -= ordinary_nodes;
+                    /* A witness or exhaustive traversal decides this target.
+                       Other interruptions must also propagate as incomplete. */
+                    if (n || !aborted || ordinary_nodes != sample ||
+                        (deadline_nanoseconds && lagr_monotonic_nanoseconds() >= deadline_nanoseconds))
+                        goto fallback_done;
+                    budget.headroom = INT_MAX - shared->limit;
+                    budget.base_nodes = allowance;
+                    budget.parallel_start = lagr_monotonic_nanoseconds();
+                    growth = &budget;
+                }
+#ifdef CCUBES_MPI_FALLBACK
+                if (distributed) {
+                    n = fallback_mpi_decide(shared->chart, core_covering, core_counts,
+                        ls_best, weights, forced, forced_len, target,
+                        allowance, deadline_nanoseconds,
+                        one, &found_len_one, &aborted, &ordinary_nodes, growth);
+                } else
+#endif
+                {
+                    n = lagr_bounded_cover_search(
+                        rows, cols,
+                        rowsCovered, rowsCoveredCount,
+                        core_covering, core_counts,
+                        ls_best, weights,
+                        NULL, /* adjacency already core-restricted */
+                        forced, forced_len,
+                        target,
+                        allowance,
+                        1,
+                        one, &found_len_one,
+                        &aborted,
+                        &ordinary_nodes,
+                        deadline_nanoseconds,
+                        adaptive_finish && extra_nodes <= 0 ? 1 : bounded_workers,
+                        extra_nodes, growth
+                    );
+                }
                 visited_nodes += ordinary_nodes;
+                if (budget.bonus_nodes) {
+                    can_scale = false;
+                    shared->limit += budget.bonus_nodes;
+                    shared->deadline = budget.bonus_deadline;
+                    lagr_last_stats.polish_node_limit = shared->limit;
+                    if (!deadline_nanoseconds || budget.bonus_deadline < deadline_nanoseconds)
+                        deadline_nanoseconds = budget.bonus_deadline;
+                }
             } else if (!decided) {
                 aborted = 1;
             }
+fallback_done:
+            if (shared) shared->used += visited_nodes;
             lagr_last_stats.polish_searches++;
             lagr_last_stats.polish_nodes += visited_nodes;
 
@@ -3933,7 +4123,7 @@ static void lagr_bounded_finish(
                 NULL,
                 deadline_nanoseconds,
                 1,
-                0
+                0, NULL
             );
 
             lagr_free_core(core_covering, core_counts, rows);
@@ -4100,6 +4290,7 @@ typedef struct {
     const PIChartView *polish_chart;
     int bounded_workers;
     bool adaptive_finish;
+    IpcFinishBudget *ipc_budget;
 } LagrangianConfig;
 
 #define LAGR_PORTFOLIO_PROFILE_COUNT 6
@@ -4152,6 +4343,7 @@ static void lagr_config_for_effort(LagrangianConfig *cfg, int effort_level) {
     cfg->polish_chart = NULL;
     cfg->bounded_workers = 1;
     cfg->adaptive_finish = effort_level == 2;
+    cfg->ipc_budget = NULL;
 
     if (effort_level == 1) {
         cfg->max_iter = 1000;
@@ -4296,6 +4488,7 @@ static void lagr_merge_polish_stats(
         additional->polish_skipped_targets;
     aggregate->polish_searches += additional->polish_searches;
     aggregate->polish_nodes += additional->polish_nodes;
+    aggregate->polish_probe_nodes += additional->polish_probe_nodes;
     aggregate->polish_extra_nodes += additional->polish_extra_nodes;
     if (additional->polish_workers > aggregate->polish_workers)
         aggregate->polish_workers = additional->polish_workers;
@@ -5760,7 +5953,7 @@ static void solve_scp_lagrangian_config(
             (size_t)(cfg->polish_node_limit <= 80000 ? 32 : 128) * 1024 * 1024,
             (unsigned)ccubes_thread_count(),
             cfg->bounded_workers,
-            cfg->adaptive_finish
+            cfg->adaptive_finish, cfg->ipc_budget
         );
 
         if ((double)best_sol_size < bestUB - EPS) {
@@ -5987,13 +6180,18 @@ static void solve_scp_lagrangian_with_deadline(
     LagrangianConfig baseline;
     lagr_config_for_effort(&baseline, effort_level);
     baseline.adaptive_finish = baseline.adaptive_finish && !native_ipc;
-    baseline.bounded_workers = baseline.adaptive_finish ? ccubes_thread_count() : bounded_workers;
+    baseline.bounded_workers = (native_ipc || baseline.adaptive_finish) ? ccubes_thread_count() : bounded_workers;
     if (native_ipc) baseline.polish_chart = chart;
     lagr_apply_certification_policy(
         &baseline,
         effort_level,
         certification_requested
     );
+    IpcFinishBudget shared = {0};
+    if (native_ipc) {
+        shared = ipc_finish_budget(chart, baseline.polish_node_limit);
+        baseline.ipc_budget = &shared;
+    }
     int portfolio_enabled = baseline.portfolio_enabled;
     double portfolio_deflection_alpha = baseline.portfolio_deflection_alpha;
 
@@ -6332,6 +6530,7 @@ static void solve_scp_lagrangian_with_deadline(
             merged_stats.polish_searches;
         lagr_last_stats.polish_nodes =
             merged_stats.polish_nodes;
+        lagr_last_stats.polish_probe_nodes = merged_stats.polish_probe_nodes;
         lagr_last_stats.polish_extra_nodes = merged_stats.polish_extra_nodes;
         lagr_last_stats.polish_workers = merged_stats.polish_workers;
         lagr_last_stats.polish_active_workers = merged_stats.polish_active_workers;
@@ -6415,7 +6614,7 @@ cleanup:
         ? baseline.portfolio_max_profiles
         : 1;
     lagr_last_stats.polish_enabled = baseline.polish_enabled;
-    lagr_last_stats.polish_node_limit = baseline.polish_node_limit;
+    lagr_last_stats.polish_node_limit = native_ipc ? shared.limit : baseline.polish_node_limit;
     lagr_last_stats.polish_core_cap = baseline.polish_core_cap;
     /* assigned here, not at the presolve: solve_scp_lagrangian_config() calls
        lagr_stats_begin(), which resets the block */
@@ -7540,7 +7739,7 @@ void solve_scp_lagrangian_pool(
             norm,
             0, NULL, 0, 0,
             cfg.adaptive_finish ? ccubes_thread_count() : 1,
-            cfg.adaptive_finish
+            cfg.adaptive_finish, NULL
         );
 
         if (*solmin < solmin_before) {
