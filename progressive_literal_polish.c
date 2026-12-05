@@ -138,12 +138,66 @@ static int select_forced_literals(PolishCoverSearch *search, uint64_t *remaining
 
 enum { POLISH_AVAILABLE = -1, POLISH_EXCLUSION_END = -2 };
 
-static void polish_cover_search(
+/*
+ * Sibling exclusions can leave an uncovered OFF row with no eligible literal
+ * or force a unique literal into every completion. Use the next depth's mask
+ * for the unique rows and select each distinct forced literal once. Clearing
+ * the rows it covers does not change the eligible sets of surviving rows.
+ * Return -1 if no completion can strictly improve the incumbent.
+ */
+static int propagate_exclusions(
     PolishCoverSearch *search,
     uint64_t *remaining,
     const int *active,
     int active_count,
     int depth
+) {
+    const int words = search->off_words;
+    uint64_t *unique = &search->remaining_stack[(size_t)(depth + 1) * words];
+    const bool use_active = search->active_stack != NULL;
+    bool has_units = false;
+    for (int w = 0; w < words; ++w) {
+        unique[w] = 0;
+        const uint64_t need = remaining[w];
+        if (!need) continue;
+        uint64_t seen = 0, repeated = 0;
+        for (int i = 0; i < active_count; ++i) {
+            const int candidate = use_active ? active[i] : i;
+            if (search->excluded_next[candidate] != POLISH_AVAILABLE) continue;
+            const uint64_t bits = search->masks[(size_t)candidate * words + w];
+            repeated |= seen & bits;
+            seen |= bits;
+            if (!(need & ~repeated)) break;
+        }
+        if (need & ~seen) return -1;
+        unique[w] = need & ~repeated;
+        has_units |= unique[w] != 0;
+    }
+    if (!has_units) return 0;
+
+    int forced = 0;
+    for (int i = 0; i < active_count; ++i) {
+        const int candidate = use_active ? active[i] : i;
+        if (search->excluded_next[candidate] != POLISH_AVAILABLE) continue;
+        const uint64_t *mask = search->masks + (size_t)candidate * words;
+        for (int w = 0; w < words; ++w) {
+            if (!(unique[w] & mask[w])) continue;
+            if (depth + forced + 1 >= search->best) return -1;
+            search->current_choice[depth + forced++] = candidate;
+            for (int k = 0; k < words; ++k) remaining[k] &= ~mask[k];
+            break;
+        }
+    }
+    return forced;
+}
+
+static void polish_cover_search(
+    PolishCoverSearch *search,
+    uint64_t *remaining,
+    const int *active,
+    int active_count,
+    int depth,
+    bool propagate
 ) {
     if (search->limit_reached) return;
     if (++search->nodes > search->node_limit) {
@@ -151,7 +205,9 @@ static void polish_cover_search(
         return;
     }
 
-    int uncovered = -1;
+    int uncovered;
+scan_remaining:
+    uncovered = -1;
     for (int word = 0; word < search->off_words; ++word) {
         if (remaining[word]) {
             uncovered = word * 64 + __builtin_ctzll(remaining[word]);
@@ -206,6 +262,18 @@ static void polish_cover_search(
         }
     }
     if (!can_improve) return;
+    if (propagate) {
+        const int forced = propagate_exclusions(
+            search, remaining, active, active_count, depth
+        );
+        if (forced < 0) return;
+        if (forced > 0) {
+            /* Resume after forcing without charging a second node visit. */
+            depth += forced;
+            propagate = false;
+            goto scan_remaining;
+        }
+    }
 
     uint64_t *next = &search->remaining_stack[
         (size_t)(depth + 1) * (size_t)search->off_words
@@ -232,7 +300,8 @@ static void polish_cover_search(
             next,
             use_active ? child_active : NULL,
             branch_count,
-            depth + 1
+            depth + 1,
+            excluded_head != POLISH_EXCLUSION_END
         );
         if (search->limit_reached) break;
         /* Assign a support to the first branch-row literal it contains.
@@ -424,7 +493,7 @@ static void propose_cube(
     const int forced = select_forced_literals(&search, remaining);
     if (forced >= support) return;
     for (int i = 0; i < candidates; ++i) search.excluded_next[i] = POLISH_AVAILABLE;
-    polish_cover_search(&search, remaining, active_stack, candidates, forced);
+    polish_cover_search(&search, remaining, active_stack, candidates, forced, false);
     context->proposal_nodes[cube] = search.nodes;
     context->proposal_limited[cube] = search.limit_reached ? 1 : 0;
     if (search.best >= support) return;
