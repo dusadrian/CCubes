@@ -13,12 +13,15 @@
 typedef struct {
     int64_t value;
     int64_t *cost;
+    int64_t *row_weight; /* Optional storage for the final verified multipliers. */
+    int valid;
 } LagrRootBound;
 
 static inline int lagr_verify_root_bound(
     LagrRootBound *proof, int rows, int cols, int **covering,
     const int counts[], const double proposed[]
 ) {
+    proof->valid = 0;
     proof->value = 0;
     if (!proof->cost) return 0;
 
@@ -30,6 +33,7 @@ static inline int lagr_verify_root_bound(
         if (isfinite(y) && y > 0) {
             weight = y >= 1 ? LAGR_ROOT_SCALE : (int64_t)(y * LAGR_ROOT_SCALE);
         }
+        if (proof->row_weight) proof->row_weight[r] = weight;
         bound += weight;
         for (int j = 0; j < counts[r]; ++j) proof->cost[covering[r][j]] -= weight;
     }
@@ -45,6 +49,7 @@ static inline int lagr_verify_root_bound(
         }
         bound += cost;
     }
+    proof->valid = 1;
     proof->value = bound;
     return bound > 0 ? (int)((bound - 1) / LAGR_ROOT_SCALE + 1) : 0;
 }

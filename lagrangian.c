@@ -2608,6 +2608,8 @@ typedef struct PolishSearch {
     int *cand_buf;                /* ordered column IDs at each open depth */
     PolishCandidate *rank_buf;    /* scores are needed only while sorting one node */
     int max_row_degree;
+    const LagrRootBound *proof;
+    uint64_t slack;
     int max_cover_static;         /* max rows covered by any usable column */
     /* bitset fast path (rows <= 64 * POLISH_MASK_WORDS) */
     const uint64_t *col_mask;     /* per-column row coverage, mask_words each, or NULL */
@@ -2804,6 +2806,33 @@ static bool polish_search_rec(
     PolishSearch *search, int depth, int covered, PolishMask covered_mask, int row_start
 );
 
+/* For any completion, positive selected costs and the prices of repeated
+   row hits are nonnegative terms in its excess over the verified root bound.
+   Debit a column before changing coverage. Equality is still feasible. */
+static bool polish_charge_column(PolishSearch *search, int col, PolishMask covered) {
+    const LagrRootBound *proof = search->proof;
+    if (!proof) return true;
+    uint64_t debit = proof->cost[col] > 0 ? (uint64_t)proof->cost[col] : 0;
+    if (search->mask_words) {
+        const uint64_t *mask = search->col_mask + (size_t)col * search->mask_words;
+        for (int w = 0; w < search->mask_words; ++w) {
+            uint64_t overlap = mask[w] & covered.w[w];
+            while (overlap) {
+                debit += proof->row_weight[64 * w + __builtin_ctzll(overlap)];
+                overlap &= overlap - 1;
+            }
+        }
+    } else {
+        for (int j = 0; j < search->rowsCoveredCount[col]; ++j) {
+            int row = search->rowsCovered[col][j];
+            if (search->coverCount[row]) debit += proof->row_weight[row];
+        }
+    }
+    if (debit > search->slack) return false;
+    search->slack -= debit;
+    return true;
+}
+
 static void polish_select_column(
     PolishSearch *search,
     int depth,
@@ -2840,8 +2869,11 @@ static bool polish_search_branch(
     PolishMask covered_mask,
     int row_start
 ) {
+    uint64_t parent_slack = search->slack;
+    if (!polish_charge_column(search, col, covered_mask)) return false;
     polish_select_column(search, depth, col, &covered, &covered_mask);
     bool stop = polish_search_rec(search, depth + 1, covered, covered_mask, row_start);
+    search->slack = parent_slack;
     polish_unselect_column(search, col);
     return stop;
 }
@@ -3043,13 +3075,16 @@ static void polish_run_task(PolishSearch *search, int depth) {
     PolishMask mask = parallel->base_mask;
     /* Restore the task path without charging its already-expanded ancestors.
        The worker retains the common prefix for its next task. */
+    uint64_t base_slack = search->slack;
     int i = parallel->base_depth;
     for (; i < depth; ++i) {
         if ((i & 63) == 63 && (polish_deadline_reached(search) ||
             atomic_load_explicit(&parallel->stop, memory_order_relaxed))) break;
+        if (!polish_charge_column(search, search->chosen[i], mask)) break;
         polish_select_column(search, i, search->chosen[i], &covered, &mask);
     }
     if (i == depth) polish_search_rec(search, depth, covered, mask, 0);
+    search->slack = base_slack;
     while (i > parallel->base_depth) {
         --i;
         polish_unselect_column(search, search->chosen[i]);
@@ -3344,13 +3379,19 @@ static int lagr_bounded_cover_search(
     uint64_t deadline_nanoseconds,
     int threads,
     long extra_limit,
-    IpcFallbackBudget *budget
+    IpcFallbackBudget *budget,
+    const LagrRootBound *proof
 ) {
     if (aborted_out) *aborted_out = 0;
     if (nodes_out) *nodes_out = 0;
     if (target_total <= 0 || node_limit <= 0 || want <= 0) return 0;
     if (forced_len > target_total) return 0;
 
+    if (proof && (!proof->valid || !proof->row_weight || !proof->cost)) proof = NULL;
+    const int64_t scaled_target = (int64_t)target_total * LAGR_ROOT_SCALE;
+    if (proof && proof->value > scaled_target) return 0;
+    /* A negative bound can put this nonnegative difference above INT64_MAX. */
+    uint64_t slack = proof ? (uint64_t)scaled_target - (uint64_t)proof->value : 0;
     int free_slots = target_total - forced_len;
 
     LagrangianRowDegree *row_order = malloc((size_t)rows * sizeof(*row_order));
@@ -3399,6 +3440,8 @@ static int lagr_bounded_cover_search(
         .forced = forced,
         .forced_len = forced_len,
         .target = free_slots,
+        .proof = proof,
+        .slack = slack,
         .out_stride = target_total,
         .node_limit = node_limit,
         .deadline_nanoseconds = deadline_nanoseconds,
@@ -3445,6 +3488,7 @@ static int lagr_bounded_cover_search(
     PolishMask covered_mask = {0};
     for (int i = 0; i < forced_len; ++i) {
         int c = forced[i];
+        if (!polish_charge_column(&search, c, covered_mask)) goto cleanup;
         for (int j = 0; j < rowsCoveredCount[c]; ++j) {
             int r = rowsCovered[c][j];
             if (search.coverCount[r]++ == 0) ++covered;
@@ -3507,6 +3551,7 @@ static int lagr_bounded_cover_search(
     if (aborted_out) *aborted_out = search.aborted;
     if (nodes_out) *nodes_out = search.nodes;
 
+cleanup:
     polish_free_scratch(&search);
     free(col_mask);
     free(row_order);
@@ -3942,7 +3987,7 @@ static void lagr_bounded_finish(
                     n = lagr_bounded_cover_search(rows, cols, rowsCovered, rowsCoveredCount,
                         core_covering, core_counts, ls_best, weights, NULL, forced, forced_len,
                         target, sample, 1, one, &found_len_one, &aborted, &ordinary_nodes,
-                        deadline_nanoseconds, 1, 0, &budget);
+                        deadline_nanoseconds, 1, 0, &budget, proof);
                     visited_nodes += ordinary_nodes;
                     lagr_last_stats.polish_probe_nodes += ordinary_nodes;
                     allowance -= ordinary_nodes;
@@ -3961,7 +4006,7 @@ static void lagr_bounded_finish(
                     n = fallback_mpi_decide(shared->chart, core_covering, core_counts,
                         ls_best, weights, forced, forced_len, target,
                         allowance, deadline_nanoseconds,
-                        one, &found_len_one, &aborted, &ordinary_nodes, growth);
+                        one, &found_len_one, &aborted, &ordinary_nodes, growth, proof);
                 } else
 #endif
                 {
@@ -3980,7 +4025,7 @@ static void lagr_bounded_finish(
                         &ordinary_nodes,
                         deadline_nanoseconds,
                         adaptive_finish && extra_nodes <= 0 ? 1 : bounded_workers,
-                        extra_nodes, growth
+                        extra_nodes, growth, proof
                     );
                 }
                 visited_nodes += ordinary_nodes;
@@ -4123,7 +4168,7 @@ fallback_done:
                 NULL,
                 deadline_nanoseconds,
                 1,
-                0, NULL
+                0, NULL, proof
             );
 
             lagr_free_core(core_covering, core_counts, rows);
@@ -4909,6 +4954,7 @@ bool lagrangian_calibrate_multipliers(
     stats->stop_reason = stop_reason;
     lagr_calibration_stats = previous_calibration_stats;
 
+    free(proof.row_weight);
     free(proof.cost);
     free(multipliers);
     free(best_multipliers);
@@ -5930,6 +5976,7 @@ static void solve_scp_lagrangian_config(
         );
 
         int proved = 0;
+        proof.row_weight = calloc((size_t)rows, sizeof(*proof.row_weight));
         lagr_verify_root_bound(&proof, rows, cols, colsCovering, colsCoveringCount, t_best);
         lagr_bounded_finish(
             rows,
@@ -6002,6 +6049,7 @@ static void solve_scp_lagrangian_config(
         last_continuous_improvement_iteration;
     lagr_last_stats.step_contractions = step_contractions;
 
+    free(proof.row_weight);
     free(proof.cost);
     free(t);
     free(t_best);
@@ -7715,6 +7763,7 @@ void solve_scp_lagrangian_pool(
         int proved = (stop_reason == LAGR_STOP_OPTIMAL);
         int solmin_before = *solmin;
 
+        proof.row_weight = calloc((size_t)rows, sizeof(*proof.row_weight));
         lagr_verify_root_bound(&proof, rows, cols, colsCovering, colsCoveringCount, t_best);
         lagr_bounded_finish(
             rows,
@@ -7800,6 +7849,7 @@ void solve_scp_lagrangian_pool(
     }
 
     /* cleanup */
+    free(proof.row_weight);
     free(proof.cost);
     free(t);
     free(t_best);

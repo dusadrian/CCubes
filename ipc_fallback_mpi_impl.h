@@ -3,7 +3,8 @@
 
 typedef struct {
     int rows, cols, target, forced_len, threads;
-    int has_scores, has_weights;
+    int has_scores, has_weights, has_proof;
+    int64_t root_value;
     uint64_t entries;
     long limit;
     int adaptive;
@@ -15,6 +16,7 @@ typedef struct {
     FallbackShare share;
     int **row_cols, **col_rows, *row_counts, *col_counts, *forced;
     double *scores, *weights;
+    LagrRootBound proof;
     int *solution, terms, found, aborted;
     long visited, activity[2];
     int winner;
@@ -59,7 +61,7 @@ static void *fallback_search_rank(void *arg) {
     r->found = lagr_bounded_cover_search(j->rows, j->cols, r->col_rows, r->col_counts,
         r->row_cols, r->row_counts, r->scores, r->weights, NULL, r->forced, j->forced_len,
         j->target, j->adaptive ? LONG_MAX : j->limit, 1, r->solution, &r->terms, &r->aborted, &r->visited,
-        r->deadline, j->threads, 0, NULL);
+        r->deadline, j->threads, 0, NULL, j->has_proof ? &r->proof : NULL);
     fallback_share = NULL;
     pthread_mutex_lock(&r->share.mutex);
     r->share.finished = true;
@@ -139,6 +141,12 @@ static void fallback_collective(FallbackRank *r, int **root_rows) {
     if (follower) {
         r->row_counts = calloc(j->rows, sizeof(int));
         r->forced = calloc(j->forced_len ? j->forced_len : 1, sizeof(int));
+        if (j->has_proof) {
+            r->proof.value = j->root_value;
+            r->proof.valid = 1;
+            r->proof.cost = calloc(j->cols, sizeof(*r->proof.cost));
+            r->proof.row_weight = calloc(j->rows, sizeof(*r->proof.row_weight));
+        }
         if (j->has_scores) r->scores = calloc(j->cols, sizeof(double));
         if (j->has_weights) r->weights = calloc(j->cols, sizeof(double));
         r->solution = calloc(j->target, sizeof(int));
@@ -151,6 +159,7 @@ static void fallback_collective(FallbackRank *r, int **root_rows) {
     long *status = calloc((size_t)s->ranks * 3, sizeof(long));
     int ready = r->col_counts && r->row_counts && r->col_rows && r->row_cols &&
         (!j->forced_len || r->forced) && r->solution && forward && reverse && status &&
+        (!j->has_proof || (r->proof.cost && r->proof.row_weight)) &&
         (!j->has_scores || r->scores) && (!j->has_weights || r->weights);
     MPI_Allreduce(MPI_IN_PLACE, &ready, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
     if (!ready) {
@@ -167,6 +176,10 @@ static void fallback_collective(FallbackRank *r, int **root_rows) {
     }
     fallback_bcast(forward, n * sizeof(int), 0);
     fallback_bcast(r->forced, (size_t)j->forced_len * sizeof(int), 0);
+    if (j->has_proof) {
+        fallback_bcast(r->proof.cost, (size_t)j->cols * sizeof(*r->proof.cost), 0);
+        fallback_bcast(r->proof.row_weight, (size_t)j->rows * sizeof(*r->proof.row_weight), 0);
+    }
     if (j->has_scores) fallback_bcast(r->scores, (size_t)j->cols * sizeof(double), 0);
     if (j->has_weights) fallback_bcast(r->weights, (size_t)j->cols * sizeof(double), 0);
     for (size_t i = 0; i < n; ++i) ++r->col_counts[forward[i]];
@@ -232,6 +245,7 @@ cleanup:
     free(forward); free(reverse); free(status);
     free(r->col_counts); free(r->col_rows); free(r->row_cols);
     if (follower) {
+        free(r->proof.cost); free(r->proof.row_weight);
         free(r->row_counts); free(r->scores); free(r->weights); free(r->forced); free(r->solution);
     }
 }
@@ -244,11 +258,14 @@ void ccubes_mpi_fallback_follow(void) {
 static int fallback_mpi_decide(const PIChartView *chart, int **core, int *degrees,
     const double *scores, const double *weights, int *forced, int forced_len,
     int target, long limit, uint64_t deadline, int *out, int *terms, int *aborted, long *nodes,
-    IpcFallbackBudget *budget) {
+    IpcFallbackBudget *budget, const LagrRootBound *proof) {
+    bool has_proof = proof && proof->valid && proof->cost && proof->row_weight;
     FallbackRank r = {
         .budget = budget,
+        .proof = has_proof ? *proof : (LagrRootBound){0},
         .job = {.rows = chart->rows, .cols = chart->cols, .target = target,
             .forced_len = forced_len, .limit = limit, .adaptive = budget != NULL, .threads = ccubes_thread_count(),
+            .has_proof = has_proof, .root_value = has_proof ? proof->value : 0,
             .has_scores = scores != NULL, .has_weights = weights != NULL},
         .scores = (double *)scores, .weights = (double *)weights, .forced = forced,
         .solution = out, .row_counts = degrees, .deadline = deadline
