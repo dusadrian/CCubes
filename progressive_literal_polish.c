@@ -95,9 +95,7 @@ static bool polish_add_allocation(
  * positive by the earlier depth check. Scanning the candidates in order and
  * stopping as soon as one exceeds that threshold decides the same prune
  * without computing every coverage or the exact maximum, and the all-zero
- * case (reach <= 0) is covered by the same comparison. Visited nodes,
- * candidate order, and the returned best are therefore identical to the
- * original full computation.
+ * case (reach <= 0) is covered by the same comparison.
  */
 typedef struct {
     int off_words;
@@ -108,6 +106,7 @@ typedef struct {
     int *current_choice;
     uint64_t *remaining_stack;  /* (candidate_count + 1) * off_words */
     int *active_stack;          /* (candidate_count + 1) * candidate_count */
+    int *excluded_next; /* Worker scratch borrowed from the proposal pattern. */
     uint64_t nodes;
     uint64_t node_limit;
     bool limit_reached;
@@ -143,6 +142,8 @@ static int select_forced_literals(PolishCoverSearch *search, uint64_t *remaining
     }
     return forced;
 }
+
+enum { POLISH_AVAILABLE = -1, POLISH_EXCLUSION_END = -2 };
 
 static void polish_cover_search(
     PolishCoverSearch *search,
@@ -188,6 +189,7 @@ static void polish_cover_search(
     bool can_improve = false;
     for (int ai = 0; ai < active_count; ++ai) {
         const int candidate = use_active ? active[ai] : ai;
+        if (search->excluded_next[candidate] != POLISH_AVAILABLE) continue;
         const uint64_t *mask = &search->masks[
             (size_t)candidate * (size_t)search->off_words
         ];
@@ -220,8 +222,10 @@ static void polish_cover_search(
     const int branch_count = use_active
         ? child_count
         : search->candidate_count;
+    int excluded_head = POLISH_EXCLUSION_END;
     for (int ai = 0; ai < branch_count; ++ai) {
         const int candidate = use_active ? child_active[ai] : ai;
+        if (search->excluded_next[candidate] != POLISH_AVAILABLE) continue;
         const uint64_t *mask = &search->masks[
             (size_t)candidate * (size_t)search->off_words
         ];
@@ -238,6 +242,16 @@ static void polish_cover_search(
             depth + 1
         );
         if (search->limit_reached) break;
+        /* Assign a support to the first branch-row literal it contains.
+         * Keep this literal unavailable to subsequent siblings and their
+         * descendants. The list records only this node's exclusions. */
+        search->excluded_next[candidate] = excluded_head;
+        excluded_head = candidate;
+    }
+    while (excluded_head != POLISH_EXCLUSION_END) {
+        const int previous = search->excluded_next[excluded_head];
+        search->excluded_next[excluded_head] = POLISH_AVAILABLE;
+        excluded_head = previous;
     }
 }
 
@@ -408,6 +422,7 @@ static void propose_cube(
         .best_choice = best_choice,
         .current_choice = current_choice,
         .remaining_stack = remaining_stack,
+        .excluded_next = pattern,
         .active_stack = active_stack,
         .nodes = 0,
         .node_limit = context->node_limit,
@@ -415,6 +430,7 @@ static void propose_cube(
     };
     const int forced = select_forced_literals(&search, remaining);
     if (forced >= support) return;
+    for (int i = 0; i < candidates; ++i) search.excluded_next[i] = POLISH_AVAILABLE;
     polish_cover_search(&search, remaining, active_stack, candidates, forced);
     context->proposal_nodes[cube] = search.nodes;
     context->proposal_limited[cube] = search.limit_reached ? 1 : 0;
