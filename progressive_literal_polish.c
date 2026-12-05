@@ -113,6 +113,37 @@ typedef struct {
     bool limit_reached;
 } PolishCoverSearch;
 
+/* An OFF row excluded by just one eligible literal forces that literal
+ * into every valid support. Use the next recursion slice as scratch before
+ * branching starts. Each candidate is selected at most once, even if
+ * several OFF rows force it. */
+static int select_forced_literals(PolishCoverSearch *search, uint64_t *remaining) {
+    const int words = search->off_words;
+    uint64_t *unique = remaining + words;
+    for (int word = 0; word < words; ++word) {
+        uint64_t seen = 0;
+        uint64_t repeated = 0;
+        for (int candidate = 0; candidate < search->candidate_count; ++candidate) {
+            const uint64_t excluded = search->masks[(size_t)candidate * words + word];
+            repeated |= seen & excluded;
+            seen |= excluded;
+        }
+        unique[word] = seen & ~repeated;
+    }
+
+    int forced = 0;
+    for (int candidate = 0; candidate < search->candidate_count; ++candidate) {
+        const uint64_t *mask = search->masks + (size_t)candidate * words;
+        for (int word = 0; word < words; ++word) {
+            if (!(unique[word] & mask[word])) continue;
+            search->current_choice[forced++] = candidate;
+            for (int w = 0; w < words; ++w) remaining[w] &= ~mask[w];
+            break;
+        }
+    }
+    return forced;
+}
+
 static void polish_cover_search(
     PolishCoverSearch *search,
     uint64_t *remaining,
@@ -382,13 +413,9 @@ static void propose_cube(
         .node_limit = context->node_limit,
         .limit_reached = false
     };
-    polish_cover_search(
-        &search,
-        remaining,
-        active_stack,
-        candidates,
-        0
-    );
+    const int forced = select_forced_literals(&search, remaining);
+    if (forced >= support) return;
+    polish_cover_search(&search, remaining, active_stack, candidates, forced);
     context->proposal_nodes[cube] = search.nodes;
     context->proposal_limited[cube] = search.limit_reached ? 1 : 0;
     if (search.best >= support) return;
