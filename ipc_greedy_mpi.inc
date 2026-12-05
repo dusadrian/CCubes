@@ -2,6 +2,7 @@
  * and owns the master. Ranks construct disjoint slots of the batch. */
 #include <mpi.h>
 #include "ipc_fallback_mpi.h"
+#include "ipc_rwls_mpi.h"
 #include <stdio.h>
 
 typedef struct {
@@ -108,10 +109,19 @@ void ccubes_mpi_exact_start(void) {
     greedy_mpi_bcast(&marker, 1, sizeof(marker));
 }
 
-#ifdef HAVE_PTHREAD
 /* Only rank zero's main thread can issue commands to the follower loop. */
-static _Thread_local int fallback_ranks;
-int ccubes_mpi_fallback_ranks(void) { return fallback_ranks; }
+static _Thread_local int discovery_ranks;
+int ccubes_mpi_rwls_ranks(void) {
+    return discovery_ranks > 0 ? discovery_ranks : 1;
+}
+
+void ccubes_mpi_rwls_start(void) {
+    GreedyMPIWork marker = {.candidates = -3};
+    greedy_mpi_bcast(&marker, 1, sizeof(marker));
+}
+
+#ifdef HAVE_PTHREAD
+int ccubes_mpi_fallback_ranks(void) { return discovery_ranks; }
 
 void ccubes_mpi_fallback_start(void) {
     GreedyMPIWork marker = {.candidates = -2};
@@ -125,6 +135,10 @@ static void greedy_mpi_follow(int rank, int size) {
         GreedyMPIWork job;
         greedy_mpi_bcast(&job, 1, sizeof(job));
         if (!job.candidates) break;
+        if (job.candidates == -3) {
+            ccubes_mpi_rwls_follow();
+            continue;
+        }
 #ifdef HAVE_PTHREAD
         if (job.candidates == -2) {
             ccubes_mpi_fallback_follow();
@@ -231,9 +245,7 @@ int main(int argc, char **argv) {
     greedy_mpi_require(size >= 1 && provided >= MPI_THREAD_FUNNELED);
     int status = 0;
     if (rank == 0) {
-#ifdef HAVE_PTHREAD
-        fallback_ranks = size;
-#endif
+        discovery_ranks = size;
         status = ccubes_mpi_main(argc, argv);
         if (size > 1) {
             GreedyMPIWork stop = {0};

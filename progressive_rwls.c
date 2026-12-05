@@ -9,6 +9,10 @@
 #include "progressive_rwls.h"
 
 #include "ccubes_threads.h"
+#ifdef CCUBES_DISCOVERY_MPI
+#include <mpi.h>
+#include "ipc_rwls_mpi.h"
+#endif
 
 #include <assert.h>
 #include <limits.h>
@@ -582,15 +586,11 @@ static bool should_use_packed_bidirectional_incidence(
 static bool estimate_shared_memory(
     const ProgressiveNativeMaster *master,
     uint64_t incidence_entries,
+    bool packed_bidirectional,
     uint64_t *bytes
 ) {
     if (!bytes) return false;
     uint64_t total = 0;
-    const bool packed_bidirectional =
-        should_use_packed_bidirectional_incidence(
-            master,
-            incidence_entries
-        );
     if (!checked_add_u64(
         &total,
         ((uint64_t)master->rows + 1u) * sizeof(size_t)
@@ -669,11 +669,18 @@ static bool estimate_worker_memory(
         ((*bytes = total), true);
 }
 
+/* A rank keeps each assigned family's weights and tabu state between
+   rounds. The coordinator also retains candidate slots for remote results. */
+typedef struct {
+    ProgressiveNativeFeasibilityJumpStats stats;
+    int attempted, improved, policy;
+} RwlsFamilyReport;
+
 static bool estimate_peak_memory(
     const ProgressiveNativeMaster *master,
     uint64_t shared_bytes,
     uint64_t worker_bytes,
-    int families,
+    int families, int ranks,
     int incumbent_cardinality,
     uint64_t *bytes
 ) {
@@ -681,7 +688,7 @@ static bool estimate_peak_memory(
     uint64_t worker_total = 0;
     if (
         families <= 0 ||
-        !checked_mul_u64(worker_bytes, (uint64_t)families, &worker_total) ||
+        !checked_mul_u64(worker_bytes, (uint64_t)(1 + (families - 1) / ranks), &worker_total) ||
         !checked_add_u64(&parallel_bytes, worker_total) ||
         !checked_add_u64(
             &parallel_bytes,
@@ -693,6 +700,14 @@ static bool estimate_peak_memory(
         )
     ) {
         return false;
+    }
+    if (ranks > 1) {
+        const int resident = 1 + (families - 1) / ranks;
+        if (!checked_add_u64(&parallel_bytes, (uint64_t)resident * sizeof(RwlsFamilyReport)) ||
+            !checked_add_u64(&parallel_bytes, (uint64_t)(families - resident) *
+                incumbent_cardinality * sizeof(int)) ||
+            !checked_add_u64(&parallel_bytes, (uint64_t)master->count * master->words *
+                sizeof(uint64_t))) return false;
     }
     const uint64_t build_scratch =
         (uint64_t)master->rows * sizeof(size_t);
@@ -710,15 +725,12 @@ static bool estimate_peak_memory(
 static bool build_incidence(
     FeasibilityJumpIncidence *incidence,
     const ProgressiveNativeMaster *master,
-    uint64_t incidence_entries
+    uint64_t incidence_entries,
+    bool packed_bidirectional
 ) {
     memset(incidence, 0, sizeof(*incidence));
     incidence->master = master;
-    incidence->packed_bidirectional =
-        should_use_packed_bidirectional_incidence(
-            master,
-            incidence_entries
-        );
+    incidence->packed_bidirectional = packed_bidirectional;
     incidence->row_offsets = (size_t *)calloc(
         (size_t)master->rows + 1u,
         sizeof(size_t)
@@ -1845,6 +1857,14 @@ static void search_restart_family_worker(
     }
 }
 
+static void rwls_dispatch(FeasibilityJumpParallelContext *parallel, int count, int threads) {
+    if (!count) return;
+    atomic_init(&parallel->next_extra_family, 0);
+    if (!ccubes_parallel_for(0, (uint64_t)count, threads < count ? threads : count, true,
+                             search_restart_family_worker, parallel))
+        search_restart_family_worker(0, (uint64_t)count, 1, 0, 1, parallel);
+}
+
 static int candidate_symmetric_difference(
     const int *left,
     const int *right,
@@ -2069,6 +2089,41 @@ static void collect_invocation_telemetry(
     }
 }
 
+static void rwls_free_workers(FeasibilityJumpWorker *workers, int count) {
+    if (!workers) return;
+    for (int i = 0; i < count; ++i) {
+        free(workers[i].candidate);
+        destroy_state(&workers[i].state);
+    }
+    free(workers);
+}
+
+static FeasibilityJumpWorker *rwls_make_workers(const ProgressiveNativeMaster *master,
+    const FeasibilityJumpIncidence *incidence, int count, int first, int end,
+    int capacity, int incumbent_size, bool coordinator) {
+    FeasibilityJumpWorker *workers = calloc((size_t)count, sizeof(*workers));
+    if (!workers) return NULL;
+    for (int i = 0; i < count; ++i) {
+        workers[i].state.master = master;
+        bool owned = i >= first && i < end;
+        if (owned && !allocate_state(&workers[i].state, master, incidence, capacity))
+            goto failed;
+        if (coordinator || owned) {
+            workers[i].candidate = malloc((size_t)incumbent_size * sizeof(int));
+            if (!workers[i].candidate) goto failed;
+        }
+    }
+    return workers;
+failed:
+    rwls_free_workers(workers, count);
+    return NULL;
+}
+
+typedef struct RwlsMpiTeam RwlsMpiTeam;
+#ifdef CCUBES_DISCOVERY_MPI
+#include "ipc_rwls_mpi_impl.h"
+#endif
+
 static uint64_t rwls_saturating_product(uint64_t value, uint64_t multiplier) {
     return value > UINT64_MAX / multiplier ? UINT64_MAX : value * multiplier;
 }
@@ -2105,8 +2160,12 @@ static bool search_target_adaptive(
     int *candidate,
     int *best_failed_uncovered_rows,
     ProgressiveNativeFeasibilityJumpStats *stats,
-    bool fixed_only
+    bool fixed_only,
+    RwlsMpiTeam *mpi_team
 ) {
+#ifndef CCUBES_DISCOVERY_MPI
+    (void)mpi_team;
+#endif
     const int target = incumbent_cardinality - 1;
     int best_failed_uncovered = workers[0].state.master->rows;
     int family_ordinals[RWLS_MAX_LOGICAL_FAMILIES];
@@ -2206,25 +2265,12 @@ static bool search_target_adaptive(
             .steps_per_family = steps,
             .extra_steps = extra_steps
         };
-        atomic_init(&parallel.next_extra_family, 0);
-        const bool parallel_completed = ccubes_parallel_for(
-            0,
-            (uint64_t)eligible_count,
-            round_threads,
-            true,
-            search_restart_family_worker,
-            &parallel
-        );
-        if (!parallel_completed) {
-            search_restart_family_worker(
-                0,
-                (uint64_t)eligible_count,
-                1,
-                0,
-                1,
-                &parallel
-            );
-        }
+#ifdef CCUBES_DISCOVERY_MPI
+        if (mpi_team)
+            rwls_mpi_dispatch(mpi_team, &parallel, eligible_count, round_threads);
+        else
+#endif
+            rwls_dispatch(&parallel, eligible_count, round_threads);
         if (parallel.physical_threads_used > stats->threads_used) {
             stats->threads_used = parallel.physical_threads_used;
         }
@@ -2308,8 +2354,8 @@ static bool search_target_adaptive(
     return false;
 }
 
-ProgressiveNativeFeasibilityJumpStatus
-progressive_native_feasibility_jump_improve(
+static ProgressiveNativeFeasibilityJumpStatus rwls_improve(
+    int ranks,
     const ProgressiveNativeMaster *master,
     int incumbent_cardinality,
     const int *incumbent_columns,
@@ -2374,6 +2420,7 @@ progressive_native_feasibility_jump_improve(
             );
         }
     }
+    const bool packed = should_use_packed_bidirectional_incidence(master, incidence_entries);
     uint64_t shared_bytes = 0;
     uint64_t worker_bytes = 0;
     const int selected_capacity = options->worker_policy ==
@@ -2384,6 +2431,7 @@ progressive_native_feasibility_jump_improve(
         !estimate_shared_memory(
             master,
             incidence_entries,
+            packed,
             &shared_bytes
         ) ||
         !estimate_worker_memory(
@@ -2431,7 +2479,9 @@ progressive_native_feasibility_jump_improve(
            one fewer family per cohort and still needs a full team. */
         const int retry_width = cohort - (options->worker_policy == PROGRESSIVE_RWLS_WORKER_MIXED);
         const int max_cohorts = RWLS_MAX_LOGICAL_FAMILIES / cohort;
-        int cohorts = 1 + (physical_thread_count - 1) / retry_width;
+        int64_t executors = (int64_t)physical_thread_count * ranks;
+        if (executors > RWLS_MAX_LOGICAL_FAMILIES) executors = RWLS_MAX_LOGICAL_FAMILIES;
+        int cohorts = 1 + ((int)executors - 1) / retry_width;
         if (cohorts > max_cohorts) cohorts = max_cohorts;
         int parallel_families = cohorts * cohort;
         if (parallel_families > family_count &&
@@ -2457,7 +2507,7 @@ progressive_native_feasibility_jump_improve(
         master,
         shared_bytes,
         worker_bytes,
-        family_count,
+        family_count, ranks,
         incumbent_cardinality,
         &allocated_bytes
     )) {
@@ -2467,7 +2517,7 @@ progressive_native_feasibility_jump_improve(
         while (allocated_bytes > options->memory_budget_bytes &&
                family_count > options->mixed_soft_worker_divisor) {
             family_count -= options->mixed_soft_worker_divisor;
-            if (!estimate_peak_memory(master, shared_bytes, worker_bytes, family_count,
+            if (!estimate_peak_memory(master, shared_bytes, worker_bytes, family_count, ranks,
                                       incumbent_cardinality, &allocated_bytes))
                 return PROGRESSIVE_NATIVE_FEASIBILITY_JUMP_OUT_OF_MEMORY;
         }
@@ -2477,11 +2527,7 @@ progressive_native_feasibility_jump_improve(
     stats->best_uncovered_rows = master->rows;
     stats->last_failed_uncovered_rows = master->rows;
     stats->incidence_entries = incidence_entries;
-    stats->bidirectional_incidence =
-        should_use_packed_bidirectional_incidence(
-            master,
-            incidence_entries
-        );
+    stats->bidirectional_incidence = packed;
     stats->shared_cache_bytes = progressive_rwls_shared_cache_bytes();
     stats->packed_incidence_threshold_bytes =
         progressive_rwls_packed_incidence_threshold_bytes();
@@ -2510,7 +2556,7 @@ progressive_native_feasibility_jump_improve(
     }
 
     FeasibilityJumpIncidence incidence;
-    if (!build_incidence(&incidence, master, incidence_entries)) {
+    if (!build_incidence(&incidence, master, incidence_entries, packed)) {
         destroy_incidence(&incidence);
         stats->elapsed_nanoseconds =
             jump_monotonic_nanoseconds() - started;
@@ -2521,51 +2567,33 @@ progressive_native_feasibility_jump_improve(
             stats->compulsory_columns++;
         }
     }
-    FeasibilityJumpWorker *workers =
-        (FeasibilityJumpWorker *)calloc(
-            (size_t)family_count,
-            sizeof(FeasibilityJumpWorker)
-        );
-    int *best = (int *)malloc(
-        (size_t)incumbent_cardinality * sizeof(int)
-    );
+    const int resident = 1 + (family_count - 1) / ranks;
+    FeasibilityJumpWorker *workers = rwls_make_workers(master, &incidence, family_count,
+        0, resident, selected_capacity, incumbent_cardinality, true);
+    int *best = malloc((size_t)incumbent_cardinality * sizeof(int));
+    RwlsMpiTeam *mpi_team = NULL;
+#ifdef CCUBES_DISCOVERY_MPI
+    RwlsMpiTeam team = {
+        .job = {.rows = master->rows, .words = master->words, .columns = master->count,
+                .families = family_count, .selected_capacity = selected_capacity,
+                .incumbent_size = incumbent_cardinality, .entries = incidence_entries,
+                .packed = packed},
+        .workers = workers
+    };
+    if (ranks > 1 && workers && best) {
+        ccubes_mpi_rwls_start();
+        if (rwls_mpi_open(&team, master)) mpi_team = &team;
+        else {
+            rwls_free_workers(workers, family_count);
+            workers = NULL;
+        }
+    }
+#endif
     if (!workers || !best) {
-        free(workers);
+        rwls_free_workers(workers, family_count);
         free(best);
         destroy_incidence(&incidence);
-        stats->elapsed_nanoseconds =
-            jump_monotonic_nanoseconds() - started;
-        return PROGRESSIVE_NATIVE_FEASIBILITY_JUMP_OUT_OF_MEMORY;
-    }
-    int allocated_families = 0;
-    for (; allocated_families < family_count; ++allocated_families) {
-        FeasibilityJumpWorker *worker = &workers[allocated_families];
-        if (!allocate_state(
-            &worker->state,
-            master,
-            &incidence,
-            selected_capacity
-        )) {
-            break;
-        }
-        worker->candidate = (int *)malloc(
-            (size_t)incumbent_cardinality * sizeof(int)
-        );
-        if (!worker->candidate) {
-            destroy_state(&worker->state);
-            break;
-        }
-    }
-    if (allocated_families != family_count) {
-        for (int family = 0; family < allocated_families; ++family) {
-            free(workers[family].candidate);
-            destroy_state(&workers[family].state);
-        }
-        free(workers);
-        free(best);
-        destroy_incidence(&incidence);
-        stats->elapsed_nanoseconds =
-            jump_monotonic_nanoseconds() - started;
+        stats->elapsed_nanoseconds = jump_monotonic_nanoseconds() - started;
         return PROGRESSIVE_NATIVE_FEASIBILITY_JUMP_OUT_OF_MEMORY;
     }
     stats->logical_family_states = family_count;
@@ -2609,7 +2637,7 @@ progressive_native_feasibility_jump_improve(
                 workers[0].candidate,
                 &best_failed_uncovered,
                 stats,
-                false
+                false, mpi_team
             );
             if (
                 !improved &&
@@ -2631,7 +2659,7 @@ progressive_native_feasibility_jump_improve(
                     workers[0].candidate,
                     &recovery_failed_uncovered,
                     stats,
-                    true
+                    true, mpi_team
                 );
                 if (recovery_failed_uncovered < best_failed_uncovered) {
                     best_failed_uncovered = recovery_failed_uncovered;
@@ -2674,42 +2702,46 @@ progressive_native_feasibility_jump_improve(
             }
         }
     }
-    int *returned = (int *)malloc(
-        (size_t)best_cardinality * sizeof(int)
-    );
-    if (!returned) {
-        free(best);
-        for (int family = 0; family < family_count; ++family) {
-            free(workers[family].candidate);
-            destroy_state(&workers[family].state);
-        }
-        free(workers);
-        destroy_incidence(&incidence);
-        stats->elapsed_nanoseconds =
-            jump_monotonic_nanoseconds() - started;
-        return PROGRESSIVE_NATIVE_FEASIBILITY_JUMP_OUT_OF_MEMORY;
-    }
-    memcpy(
-        returned,
-        best,
-        (size_t)best_cardinality * sizeof(int)
-    );
-    *selected_columns = returned;
+#ifdef CCUBES_DISCOVERY_MPI
+    if (mpi_team) rwls_mpi_close(mpi_team);
+#endif
+    *selected_columns = best;
     *cardinality = best_cardinality;
     stats->final_cardinality = best_cardinality;
     collect_invocation_telemetry(
         stats,
         workers,
-        family_count,
+        resident,
         master->count
     );
     stats->elapsed_nanoseconds = jump_monotonic_nanoseconds() - started;
-    free(best);
-    for (int family = 0; family < family_count; ++family) {
-        free(workers[family].candidate);
-        destroy_state(&workers[family].state);
-    }
-    free(workers);
+    rwls_free_workers(workers, family_count);
     destroy_incidence(&incidence);
     return PROGRESSIVE_NATIVE_FEASIBILITY_JUMP_OK;
+}
+
+ProgressiveNativeFeasibilityJumpStatus
+progressive_native_feasibility_jump_improve(
+    const ProgressiveNativeMaster *master,
+    int incumbent_cardinality,
+    const int *incumbent_columns,
+    const ProgressiveNativeFeasibilityJumpOptions *options,
+    int **selected_columns,
+    int *cardinality,
+    ProgressiveNativeFeasibilityJumpStats *stats
+) {
+    int ranks = 1;
+#ifdef CCUBES_DISCOVERY_MPI
+    ranks = ccubes_mpi_rwls_ranks();
+#endif
+    ProgressiveNativeFeasibilityJumpStatus status = rwls_improve(ranks, master,
+        incumbent_cardinality, incumbent_columns, options, selected_columns, cardinality, stats);
+    /* Distributed setup may require a chart copy which exceeds one node's budget.
+       Allocation failures occur before the first search round. */
+    if (ranks > 1 && (status == PROGRESSIVE_NATIVE_FEASIBILITY_JUMP_MEMORY_LIMIT ||
+                      status == PROGRESSIVE_NATIVE_FEASIBILITY_JUMP_OUT_OF_MEMORY)) {
+        status = rwls_improve(1, master, incumbent_cardinality, incumbent_columns,
+            options, selected_columns, cardinality, stats);
+    }
+    return status;
 }
