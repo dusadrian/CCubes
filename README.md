@@ -127,6 +127,7 @@ Arguments with values accept either `--name VALUE` or `--name=VALUE`. A dash in 
 | `--log-file` | File path | Append run diagnostics and solver logs for any backend and output count; defaults to debug level `1` unless `--debug` is supplied. |
 | `--help` | — | Print usage and the complete argument list, then exit. |
 | `--progressive-cover` | — | Select IPC; equivalent to `--route ipc`. |
+| `--ipc-repair` | — | Enable native IPC repair and repair-weighted pricing before recovery. |
 | `--ipc-fast` | — | Select fast IPC. Recovery stops at the verified lower bound for the current pool and ends an ordinary retry loop after one round that fails to reduce the best number of uncovered rows. Native IPC automatically polishes literals with early stopping. Exact pricing defaults to off. No per-output time target is required. |
 | `--route` | `auto`, `ordinary`, `ipc` | Select the minimization pipeline; default `ordinary`. The legacy value `e0` means `ordinary`. |
 | `--pool-input` | File path | Load a validated single-output IPC pool and continue normal minimization. |
@@ -216,7 +217,7 @@ Run `make test` in the CCubesIPC development workspace with the local test files
 
 Use `--route ipc` for the native incremental prime-cover solver. It handles constant outputs directly and solves and merges supported outputs independently. With `--route auto`, eligible wide or dense inputs can select IPC. Ordinary-only requests such as checkpoints, certification, pooling, and an explicit Gurobi solver keep the ordinary route when automatic routing is selected. The `CCUBES_ROUTE` line records the choice and reason.
 
-IPC defaults to the native master at effort zero with greedy and exact pricing, native repair, bounded recovery, and automatic literal polishing. It runs without Gurobi. The ordinary route retains its optional Gurobi solver and falls back to the hybrid solver if Gurobi support was not built in. The IPC target is soft. Exact pricing extends the target. The optional global-bound stage has its own allowance. On a single-output run, the solver can publish validated incumbents atomically as it progresses.
+IPC defaults to the native master at effort zero with greedy and exact pricing, full-pool reweighted local search (RWLS) for recovery, and automatic literal polishing. Add `--ipc-repair` to enable native repair and repair-weighted pricing before recovery. It runs without Gurobi. The ordinary route retains its optional Gurobi solver and falls back to the hybrid solver if Gurobi support was not built in. The IPC target is soft. Exact pricing extends the target. The optional global-bound stage has its own allowance. On a single-output run, the solver can publish validated incumbents atomically as it progresses.
 
 Native IPC, including `--ipc-fast`, preserves cube count and stops polishing after a pass shortens no cubes, or when a later pass shortens fewer than one quarter as many cubes as the preceding pass. At most four passes run. Existing commands should omit both `--literal-polish` and `--literal-polish-time-limit` and their values.
 

@@ -50,6 +50,7 @@ typedef struct {
     bool legacy_options;
     bool progressive_cover;
     bool ipc_fast;
+    bool ipc_repair;
     const char *route;
 } CliOptions;
 

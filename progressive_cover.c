@@ -83,7 +83,7 @@ void progressive_cover_options_default(
         .native_effort_level = 0,
 
         .native_repair_attempt_limit = 16,
-        .native_repair_pricing = true,
+        .native_repair_pricing = false,
         .native_repair_penalty = 1.0,
         .native_repair_time_share = 0.05,
         .native_feasibility_jump_seconds = 1.0,

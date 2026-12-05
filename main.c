@@ -1243,7 +1243,7 @@ int main(int argc, char *argv[])
         );
     }
 
-    if (!PROGRESSIVE_COVER && ccubes_options_require_ipc()) {
+    if (!PROGRESSIVE_COVER && (ccubes_options_require_ipc() || options.ipc_repair)) {
         fprintf(stderr, "Error: IPC settings require the IPC route; use --route ipc.\n");
         free(nofvalues);
         free(chk_stop_counter);
@@ -1306,7 +1306,6 @@ int main(int argc, char *argv[])
         int progressive_native_effort = 0;
 
         int progressive_native_repair_attempts = 16;
-        bool progressive_native_repair = true;
         double progressive_native_repair_penalty = 1.0;
         double progressive_native_repair_time_share = 0.05;
         double progressive_native_feasibility_jump_seconds =
@@ -1422,7 +1421,7 @@ int main(int argc, char *argv[])
         progressive_options.native_repair_attempt_limit =
             progressive_native_repair_attempts;
         progressive_options.native_repair_pricing =
-            progressive_native_repair;
+            options.ipc_repair;
         progressive_options.native_repair_penalty =
             progressive_native_repair_penalty;
         progressive_options.native_repair_time_share =
