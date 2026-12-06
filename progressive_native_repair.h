@@ -74,6 +74,19 @@ bool progressive_native_repair_prepare(
     ProgressiveNativeRepairPlan *plan
 );
 
+/* The same preparation when the incumbent is already mapped into the pool.
+ * NULL multipliers start with equal row weights before the uncovered penalty. */
+bool progressive_native_repair_prepare_columns(
+    const ProgressiveNativeMaster *master,
+    int incumbent_cardinality,
+    const int *incumbent_columns,
+    const double *multipliers,
+    double uncovered_penalty,
+    int requested_destroy_count,
+    int neighborhood,
+    ProgressiveNativeRepairPlan *plan
+);
+
 /*
  * Adaptive LNS sizing policy. A nonpositive current count selects the normal
  * starting size. Repeated non-improvements grow the neighborhood gradually,

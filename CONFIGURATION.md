@@ -47,6 +47,15 @@ For the ordinary hybrid solver, effort 2 starts each smaller-cover search serial
 
 With `--ipc-repair`, small residual components can also be solved by split-and-join. Native repair keeps the verified candidate with the fewest cubes, breaking ties by its total input literals. A cube-count proof applies to the retained columns and frozen exterior of that repair. Proving the least possible literal count at that cube count is a separate optimization.
 
+At terminal recovery, an MPI allocation with at least 32 effective four-worker groups
+and contributing groups on at least two hosts also tries repair automatically.
+One quarter of the groups try frozen-pool repairs from the common incumbent,
+split between smaller neighborhoods suited to split-and-join and wider native
+repairs. The search and pricing groups use the remaining workers. The coordinator
+verifies the winning cover and compares cube count first and then total input
+literals. Any proof from a repair applies to that repair’s frozen exterior and
+pool. Automatic terminal repair uses the existing recovery deadline.
+
 ## Native IPC fallback work
 
 The native master starts each solve with the effort preset (400,000 visits at effort 1). Use `--ipc-fallback-nodes N` to fix the total from 1 to 2,147,483,647. Warm search, calibration, local workers, MPI ranks and successive targets and profiles all spend from this same allowance.

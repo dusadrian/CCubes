@@ -48,7 +48,7 @@ static bool fallback_take_credit(FallbackShare *share);
 #define LAGR_EFFORT_ZERO_PRIMAL_UB_CADENCE 3
 #endif
 
-static LagrangianStats lagr_last_stats = {
+static _Thread_local LagrangianStats lagr_last_stats = {
     .rows = 0,
     .cols = 0,
     .iterations = 0,

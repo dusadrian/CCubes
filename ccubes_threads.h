@@ -25,6 +25,8 @@ int ccubes_available_thread_count(void);
 int ccubes_effective_thread_count(int requested_threads);
 void ccubes_set_thread_count(int threads);
 int ccubes_thread_count(void);
+/* Restrict teams started by this caller to its share of the allocation. */
+void ccubes_limit_current_thread(int limit);
 const char *ccubes_thread_backend(void);
 
 /* One controller per independent kernel/workload class. Observations include

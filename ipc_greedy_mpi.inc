@@ -114,7 +114,9 @@ static _Thread_local int discovery_ranks;
 #ifdef CCUBES_RWLS_PORTFOLIO
 extern int ccubes_portfolio_cpu_ids(int *, int);
 extern int ccubes_portfolio_bind_rank(const int *, int);
-static int portfolio_thread_limit, portfolio_capacity;
+static int portfolio_thread_limit, portfolio_capacity, portfolio_hosts, portfolio_host_leader;
+int ccubes_mpi_portfolio_host_leader(void) { return portfolio_host_leader; }
+int ccubes_mpi_portfolio_hosts(void) { return portfolio_hosts; }
 int ccubes_mpi_portfolio_threads(void) { return portfolio_thread_limit; }
 int ccubes_mpi_portfolio_capacity(void) { return portfolio_capacity; }
 
@@ -176,7 +178,11 @@ static void portfolio_discover_capacity(void) {
         free(ids);
     } else
         portfolio_thread_limit = ccubes_available_thread_count() / peers;
+    MPI_Comm_rank(MPI_COMM_WORLD, &portfolio_host_leader);
+    MPI_Bcast(&portfolio_host_leader, 1, MPI_INT, 0, node);
     MPI_Comm_free(&node);
+    int leader = local_rank == 0;
+    MPI_Allreduce(&leader, &portfolio_hosts, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
     int groups = portfolio_thread_limit / 4;
     MPI_Allreduce(&groups, &portfolio_capacity, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
 }

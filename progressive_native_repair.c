@@ -594,13 +594,38 @@ bool progressive_native_repair_prepare(
     ProgressiveNativeRepairPlan *plan
 ) {
     if (plan) memset(plan, 0, sizeof(*plan));
+    if (incumbent_cardinality <= 1 || !multipliers || !plan) return false;
+
+    int *columns = malloc((size_t)incumbent_cardinality * sizeof(*columns));
+    if (!columns) return false;
+    bool ok = progressive_native_master_map_solution(
+        master, prepared, incumbent_cardinality, incumbent_solution, columns);
+    if (ok) {
+        ok = progressive_native_repair_prepare_columns(
+            master, incumbent_cardinality, columns, multipliers, uncovered_penalty,
+            requested_destroy_count, neighborhood, plan);
+    }
+    free(columns);
+    return ok;
+}
+
+bool progressive_native_repair_prepare_columns(
+    const ProgressiveNativeMaster *master,
+    int incumbent_cardinality,
+    const int *incumbent_columns,
+    const double *multipliers,
+    double uncovered_penalty,
+    int requested_destroy_count,
+    int neighborhood,
+    ProgressiveNativeRepairPlan *plan
+) {
+    if (plan) memset(plan, 0, sizeof(*plan));
     if (
         !master ||
         master->rows <= 0 ||
         master->count <= 0 ||
         incumbent_cardinality <= 1 ||
-        !incumbent_solution ||
-        !multipliers ||
+        !incumbent_columns ||
         uncovered_penalty < 0.0 ||
         neighborhood < 0 ||
         !plan
@@ -630,14 +655,7 @@ bool progressive_native_repair_prepare(
         !destroyed ||
         !weights ||
         !coverage_count ||
-        !rank ||
-        !progressive_native_master_map_solution(
-            master,
-            prepared,
-            incumbent_cardinality,
-            incumbent_solution,
-            columns
-        )
+        !rank
     ) {
         free(columns);
         free(destroyed);
@@ -645,6 +663,19 @@ bool progressive_native_repair_prepare(
         free(coverage_count);
         free(rank);
         return false;
+    }
+
+    for (int cube = 0; cube < incumbent_cardinality; ++cube) {
+        const int column = incumbent_columns[cube];
+        if (column < 0 || column >= master->count) {
+            free(columns);
+            free(destroyed);
+            free(weights);
+            free(coverage_count);
+            free(rank);
+            return false;
+        }
+        columns[cube] = column;
     }
 
     for (int cube = 0; cube < incumbent_cardinality; ++cube) {
@@ -727,7 +758,7 @@ bool progressive_native_repair_prepare(
     for (int row = 0; row < master->rows; ++row) {
         bool missing = coverage_count[row] == 0;
         uncovered += missing ? 1 : 0;
-        weights[row] = multipliers[row] +
+        weights[row] = (multipliers ? multipliers[row] : 0.0) +
             (missing ? uncovered_penalty : 0.0);
     }
 

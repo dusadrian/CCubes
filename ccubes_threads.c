@@ -25,6 +25,11 @@
 #endif
 
 static int ccubes_configured_threads = 0;
+static _Thread_local int ccubes_thread_limit;
+
+void ccubes_limit_current_thread(int limit) {
+    ccubes_thread_limit = limit;
+}
 
 typedef struct {
     ccubes_range_worker worker;
@@ -131,6 +136,8 @@ int ccubes_effective_thread_count(int requested_threads) {
     if (threads <= 0)
         threads = ccubes_configured_threads > 0 ? ccubes_configured_threads : ccubes_default_thread_count();
     int available = ccubes_available_thread_count();
+    if (ccubes_thread_limit > 0 && available > ccubes_thread_limit)
+        available = ccubes_thread_limit;
     if (threads > available) threads = available;
     return threads > 0 ? threads : 1;
 }

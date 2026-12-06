@@ -69,9 +69,18 @@ static PortfolioWinner run_portfolio_ranks(RwlsPortfolioJob job, const uint64_t 
 #endif
     int local = threads / RWLS_GROUP_WORKERS;
     uint64_t groups = portfolio_sum(local, ranks);
-    if (groups < RWLS_PORTFOLIO_MIN_GROUPS || groups > INT_MAX / 4)
+    if (groups < RWLS_PORTFOLIO_MIN_GROUPS || groups > INT_MAX / 5)
         return winner;
     job.groups = (int)groups;
+    job.repair = ccubes_rwls_repair_enabled(job.hosts, job.groups);
+#ifdef CCUBES_DISCOVERY_MPI
+    if (job.repair) {
+        int host = ccubes_mpi_portfolio_host_leader();
+        int64_t first_host = portfolio_min(local ? host : INT_MAX, ranks);
+        int64_t last_host = -portfolio_min(local ? -host : INT_MAX, ranks);
+        job.repair = first_host < last_host;
+    }
+#endif
 #ifdef CCUBES_DISCOVERY_MPI
     if (ranks > 1) {
         MPI_Exscan(&local, &first, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
@@ -126,9 +135,9 @@ static PortfolioWinner run_portfolio_ranks(RwlsPortfolioJob job, const uint64_t 
     ccubes_run_local_groups(&job, first, local, buffers[0], buffers[1], buffers[2], buffers[3],
                             buffers[4], &o, result);
     int best = job.start_size, index = -1;
-    int64_t literals = INT64_MAX;
+    int64_t literals = job.start_literals;
     uint64_t productive = 0, iterations = 0, priced = 0, added = 0, workers = 0, families = 0,
-             roles[3] = {0};
+             roles[RWLS_GROUP_ROLE_COUNT] = {0}, repairs = 0, repair_proofs = 0;
     for (int i = 0; i < local; i++) {
         roles[result[i].role]++;
         workers += result[i].workers;
@@ -137,6 +146,8 @@ static PortfolioWinner run_portfolio_ranks(RwlsPortfolioJob job, const uint64_t 
         iterations += result[i].iterations;
         priced += result[i].priced;
         added += result[i].added;
+        repairs += result[i].repair_attempts;
+        repair_proofs += result[i].repair_proofs;
         if (!result[i].patterns || result[i].size > best)
             continue;
         int64_t cost = 0;
@@ -157,8 +168,10 @@ static PortfolioWinner run_portfolio_ranks(RwlsPortfolioJob job, const uint64_t 
     int global_best = (int)portfolio_min(best, ranks);
     int64_t global_literals = portfolio_min(best == global_best ? literals : INT64_MAX, ranks);
     int peer = (int)portfolio_min(
-        best == global_best && literals == global_literals ? rank : INT_MAX, ranks);
-    for (int i = 0; i < 3; i++)
+        index >= 0 && best == global_best && literals == global_literals ? rank : INT_MAX, ranks);
+    repairs = portfolio_sum(repairs, ranks);
+    repair_proofs = portfolio_sum(repair_proofs, ranks);
+    for (int i = 0; i < RWLS_GROUP_ROLE_COUNT; i++)
         roles[i] = portfolio_sum(roles[i], ranks);
     int64_t first_best = INT64_MAX;
     for (int i = 0; i < local; i++)
@@ -176,7 +189,14 @@ static PortfolioWinner run_portfolio_ranks(RwlsPortfolioJob job, const uint64_t 
                 job.groups, winner.groups, roles[RWLS_GROUP_MIXED], roles[RWLS_GROUP_CURRENT],
                 roles[RWLS_GROUP_PRICING], priced, added, job.start_size, global_best,
                 winner.workers, winner.families, first_best == INT64_MAX ? 0. : first_best / 1e6);
-    if (global_best < job.start_size) {
+    if (!rank && job.repair)
+        fprintf(stderr,
+                "CCUBES_NATIVE_REPAIR_PORTFOLIO hosts=%d small=%" PRIu64 " wide=%" PRIu64
+                " attempts=%" PRIu64 " proofs=%" PRIu64 " initial_literals=%" PRId64
+                " final_literals=%" PRId64 "\n", job.hosts, roles[RWLS_GROUP_REPAIR_SMALL],
+                roles[RWLS_GROUP_REPAIR_WIDE], repairs, repair_proofs, job.start_literals,
+                global_literals);
+    if (peer != INT_MAX) {
         size_t bytes = (size_t)global_best * job.inputs * sizeof(int);
         if (!rank)
             winner.patterns = calloc(1, bytes);
@@ -249,13 +269,16 @@ static ProgressiveCoverStatus terminal_portfolio(ProgressiveNativeMaster *master
                           .words = master->words,
                           .columns = master->count,
                           .start_size = k,
+                          .start_literals = native_solution_literal_count(p->ninputs, k, result->solution),
                           .max_support = master->max_support,
                           .memory =
                               options->memory_budget_bytes / 100 * options->batch_memory_percent,
                           .seed = progressive_column_pool_fingerprint(p)};
 #ifdef CCUBES_DISCOVERY_MPI
-    if (ranks > 1)
+    if (ranks > 1) {
+        j.hosts = ccubes_mpi_portfolio_hosts();
         ccubes_mpi_portfolio_start();
+    }
 #endif
     PortfolioWinner w =
         run_portfolio_ranks(j, p->on_bits, p->off_bits, master->coverage, master->patterns, ids,

@@ -17,6 +17,7 @@ using std::atomic_uint_fast64_t;
 #endif
 extern "C" {
 #include "ipc_rwls_portfolio.h"
+#include "progressive_native_repair.h"
 #include "ccubes_threads.h"
 }
 namespace {
@@ -507,6 +508,84 @@ void Group::price(size_t cap) {
 }
 } // namespace
 
+/* Keep chart storage shared. Each call constructs and solves a private
+ * neighborhood of the common incumbent, without modifying the retained pool. */
+static void run_repair_group(const RwlsPortfolioJob &job, int ordinal,
+                             const uint64_t *coverage, const int *patterns, const int *start,
+                             uint64_t deadline, RwlsGroupResult &result) {
+    ccubes_limit_current_thread(RWLS_GROUP_WORKERS);
+    ProgressiveNativeMaster master{};
+    master.rows = job.rows;
+    master.words = job.words;
+    master.ninputs = job.inputs;
+    master.max_support = job.max_support;
+    master.count = job.columns;
+    master.capacity = job.columns;
+    master.coverage = const_cast<uint64_t *>(coverage);
+    master.patterns = const_cast<int *>(patterns);
+    int width = progressive_native_repair_next_destroy_count(job.start_size, 0);
+    const bool small = result.role == RWLS_GROUP_REPAIR_SMALL;
+    if (small)
+        width = std::max(2, width / 2);
+    int best_size = job.start_size;
+    int64_t best_literals = job.start_literals;
+    constexpr int attempts = 4;
+    for (int attempt = 0; attempt < attempts; ++attempt) {
+        const auto now = clock_ns();
+        if (now >= deadline)
+            break;
+        const auto attempt_deadline = now + (deadline - now) / (attempts - attempt);
+        ProgressiveNativeRepairPlan plan{};
+        if (!progressive_native_repair_prepare_columns(
+                &master, job.start_size, start, nullptr, 1.0, width,
+                ordinal + attempt * job.groups, &plan))
+            continue;
+        result.workers = ccubes_thread_count();
+        const uint64_t rows = plan.uncovered_rows;
+        // Account for the dense worst case of the compact chart and the two incidence arrays.
+        const bool fits_memory = rows <= job.memory / 16 / job.columns;
+        const bool eligible = (!small || rows <= 1024) &&
+            fits_memory && clock_ns() < attempt_deadline;
+        int *ids = nullptr;
+        int size = 0;
+        ProgressiveNativeRepairStats stats{};
+        bool solved = false;
+        if (eligible) {
+            ++result.repair_attempts;
+            solved = progressive_native_repair_solve(
+                &master, &plan, &ids, &size, &stats, attempt_deadline);
+            if (solved && stats.split_join_proved)
+                ++result.repair_proofs;
+        }
+        progressive_native_repair_destroy(&plan);
+        if (!small)
+            width = progressive_native_repair_next_destroy_count(job.start_size, width);
+        if (solved && size <= best_size) {
+            int64_t literals = 0;
+            for (int i = 0; i < size; ++i) {
+                const int *pattern = patterns + (size_t)ids[i] * job.inputs;
+                for (int j = 0; j < job.inputs; ++j)
+                    literals += pattern[j] != 0;
+            }
+            if (size < best_size || literals < best_literals) {
+                const size_t length = (size_t)size * job.inputs;
+                auto *candidate = static_cast<int *>(malloc(length * sizeof(int)));
+                if (candidate) {
+                    for (int i = 0; i < size; ++i)
+                        memcpy(candidate + (size_t)i * job.inputs,
+                               patterns + (size_t)ids[i] * job.inputs, job.inputs * sizeof(int));
+                    free(result.patterns);
+                    result.patterns = candidate;
+                    result.size = best_size = size;
+                    best_literals = literals;
+                    result.best_seconds = (clock_ns() - job.local_origin) / 1e9;
+                }
+            }
+        }
+        free(ids);
+    }
+}
+
 static void run_group(const RwlsPortfolioJob *j, int id, RwlsGroupRole role, const uint64_t *on,
                       const uint64_t *off, const uint64_t *coverage, const int *patterns,
                       const int *start, const ProgressiveNativeFeasibilityJumpOptions *o,
@@ -606,7 +685,7 @@ extern "C" void ccubes_run_local_groups(const RwlsPortfolioJob *job, int first, 
                                         RwlsGroupResult *results) {
     std::vector<std::thread> workers;
     for (int i = 0; i < count; i++)
-        results[i].role = ccubes_rwls_group_role(first + i);
+        results[i].role = ccubes_rwls_portfolio_role(first + i, job->repair);
     try {
         for (int i = 0; i < count; i++)
             workers.emplace_back([&, i] {
@@ -617,7 +696,11 @@ extern "C" void ccubes_run_local_groups(const RwlsPortfolioJob *job, int first, 
                 }
                 int id = first + i;
                 RwlsGroupRole role = results[i].role;
-                run_group(job, id, role, on, off, coverage, patterns, start, o, results + i);
+                if (role == RWLS_GROUP_REPAIR_SMALL || role == RWLS_GROUP_REPAIR_WIDE)
+                    run_repair_group(*job, id, coverage, patterns, start,
+                                     o->deadline_nanoseconds, results[i]);
+                else
+                    run_group(job, id, role, on, off, coverage, patterns, start, o, results + i);
             });
     } catch (const std::exception &) {
     }
