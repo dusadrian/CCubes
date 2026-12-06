@@ -412,6 +412,7 @@ typedef struct {
     int *uncovered_list;
     int *uncovered_position;
     uint64_t *uncovered_bits;
+    uint64_t *exchange_scratch; /* exposed and residual row masks for R4 */
     int uncovered_words;
     int64_t *row_penalty;
     int64_t *uncovered_gain;
@@ -855,6 +856,7 @@ static void destroy_state(FeasibilityJumpState *state) {
     free(state->uncovered_list);
     free(state->uncovered_position);
     free(state->uncovered_bits);
+    free(state->exchange_scratch);
     free(state->row_penalty);
     free(state->uncovered_gain);
     free(state->private_loss);
@@ -1538,6 +1540,135 @@ static void note_best_failed_state(
         selected_state_signature(state);
 }
 
+/* Called only on a stalled fixed-target family. Evaluate before mutating the state. */
+static unsigned exchange_sample_index(uint64_t *rng, unsigned n) {
+    *rng = jump_mix64(*rng);
+    return (unsigned)(*rng % n);
+}
+
+static bool coupled_exchange(FeasibilityJumpState *state, int iter,
+                             const ProgressiveNativeFeasibilityJumpOptions *options,
+                             ProgressiveNativeFeasibilityJumpStats *stats) {
+    if (state->uncovered_rows < 1 || state->selected_columns < 2)
+        return false;
+    const ProgressiveNativeMaster *master = state->master;
+    const FeasibilityJumpIncidence *incidence = state->incidence;
+    uint64_t rng = jump_mix64(options->seed ^ (uint64_t)state->rwls_step);
+    int pivot = choose_rwls_uncovered_row(state, rng);
+    /* Penalties count prior uncovered visits. Select the highest-penalty row in
+       a four-row sample. Use a separate RNG so drop sampling is unaffected. */
+    uint64_t pivot_rng = jump_mix64(rng ^ UINT64_C(0x7069766f74));
+    if (pivot < 0)
+        return false;
+    for (int j = 1; j < 4; j++) {
+        int row = choose_rwls_uncovered_row(state, pivot_rng);
+        if (row >= 0 && state->row_penalty[row] > state->row_penalty[pivot])
+            pivot = row;
+        pivot_rng = jump_mix64(pivot_rng);
+    }
+    int first_drop = choose_rwls_remove_column(state, iter, true), second_drop = -1;
+    if (first_drop < 0)
+        return false;
+    for (int sample = 0; sample < 12; sample++) {
+        int col = state->selected_list[exchange_sample_index(&rng, state->selected_columns)];
+        if (col == first_drop || incidence->compulsory_columns[col] ||
+            state->remove_tabu_until[col] > iter)
+            continue;
+        if (second_drop < 0 || state->private_loss[col] < state->private_loss[second_drop])
+            second_drop = col;
+    }
+    if (second_drop < 0)
+        return false;
+    const int words = state->uncovered_words;
+    const uint64_t *first_drop_mask = master->coverage + (size_t)first_drop * master->words,
+                   *second_drop_mask = master->coverage + (size_t)second_drop * master->words;
+    uint64_t *exposed = state->exchange_scratch;
+    memcpy(exposed, state->uncovered_bits, (size_t)words * sizeof *exposed);
+    for (int w = 0; w < words; w++) {
+        uint64_t both = first_drop_mask[w] | second_drop_mask[w];
+        while (both) {
+            int b = __builtin_ctzll(both);
+            uint64_t bit = UINT64_C(1) << b;
+            if (64 * w + b < master->rows &&
+                state->coverage_count[64 * w + b] ==
+                    (int)!!(first_drop_mask[w] & bit) + (int)!!(second_drop_mask[w] & bit))
+                exposed[w] |= bit;
+            both &= both - 1;
+        }
+    }
+    int best = state->uncovered_rows, first_add = -1, second_add = -1;
+    const size_t begin = incidence->row_offsets[pivot],
+                 degree = incidence->row_offsets[pivot + 1] - begin;
+    if (!degree)
+        return false;
+    const int a_count = degree < 12 ? (int)degree : 12;
+    /* Rotate evenly spaced samples so an adjacency list is not searched in insertion order.
+     */
+    const int a_shift = exchange_sample_index(&rng, (unsigned)degree);
+    for (int i = 0; i < a_count && best; i++) {
+        size_t offset = (a_shift + (uint64_t)i * degree / a_count) % degree;
+        int a = incidence->row_columns[begin + offset];
+        if (state->selected[a] || state->add_tabu_until[a] > iter)
+            continue;
+        const uint64_t *first_add_mask = master->coverage + (size_t)a * master->words;
+        uint64_t *residual = exposed + words;
+        int rare = -1;
+        size_t rare_degree = SIZE_MAX;
+        for (int w = 0; w < words; w++) {
+            uint64_t residual_word = residual[w] = exposed[w] & ~first_add_mask[w];
+            while (residual_word) {
+                int row = 64 * w + __builtin_ctzll(residual_word);
+                size_t n = incidence->row_offsets[row + 1] - incidence->row_offsets[row];
+                if (n < rare_degree) {
+                    rare_degree = n;
+                    rare = row;
+                }
+                residual_word &= residual_word - 1;
+            }
+        }
+        /* If a alone covers the deficit, choose any distinct eligible second column. */
+        if (rare < 0) {
+            rare = pivot;
+            rare_degree = degree;
+        }
+        if (!rare_degree)
+            continue;
+        const int b_count = rare_degree < 16 ? (int)rare_degree : 16;
+        int b_shift = exchange_sample_index(&rng, (unsigned)rare_degree);
+        for (int j = 0; j < b_count && best; j++) {
+            int b = incidence->row_columns[incidence->row_offsets[rare] +
+                                           ((b_shift + (uint64_t)j * rare_degree / b_count) %
+                                            rare_degree)];
+            if (b == a || state->selected[b] || state->add_tabu_until[b] > iter)
+                continue;
+            const uint64_t *second_add_mask = master->coverage + (size_t)b * master->words;
+            int left = 0;
+            for (int w = 0; w < words && left < best; w++)
+                left += __builtin_popcountll(residual[w] & ~second_add_mask[w]);
+            if (left < best) {
+                best = left;
+                first_add = a;
+                second_add = b;
+            }
+        }
+    }
+    if (first_add < 0)
+        return false;
+    remove_column(state, first_drop);
+    remove_column(state, second_drop);
+    add_column(state, first_add);
+    add_column(state, second_add);
+    assert(state->uncovered_rows == best);
+    state->timestamp[first_drop] = state->timestamp[second_drop] =
+        state->timestamp[first_add] = state->timestamp[second_add] = state->rwls_step;
+    state->add_tabu_until[first_drop] = state->add_tabu_until[second_drop] =
+        state->remove_tabu_until[first_add] = state->remove_tabu_until[second_add] =
+            rwls_tabu_until(iter, options->tabu_tenure);
+    stats->remove_moves += 2;
+    stats->add_moves += 2;
+    return true;
+}
+
 static bool search_target_rwls(
     FeasibilityJumpState *state,
     int incumbent_cardinality,
@@ -1581,6 +1712,8 @@ static bool search_target_rwls(
         return collect_selection(state, candidate) == target;
     }
 
+    int lowest = state->uncovered_rows;
+    uint64_t last_progress = 0;
     const uint64_t step_limit = options->steps_per_family;
     for (uint64_t step = 0; step < step_limit; ++step) {
         if (
@@ -1597,6 +1730,22 @@ static bool search_target_rwls(
             ? INT_MAX
             : (int)state->rwls_step;
 
+        if (state->exchange_scratch) {
+            if (state->uncovered_rows < lowest) {
+                lowest = state->uncovered_rows;
+                last_progress = step;
+            }
+            if (step - last_progress >= 256 && step % 128 == 0 &&
+                coupled_exchange(state, iteration, options, stats)) {
+                if (!state->uncovered_rows) {
+                    return state->selected_columns == target &&
+                        collect_selection(state, candidate) == target;
+                }
+                raise_uncovered_penalties(state, stats);
+                note_best_failed_state(state, target, stats);
+                continue;
+            }
+        }
         const int remove = choose_rwls_remove_column(
             state,
             iteration,
@@ -2354,8 +2503,14 @@ static bool search_target_adaptive(
     return false;
 }
 
+typedef enum {
+    RWLS_SINGLE_TEAM,
+    RWLS_CURRENT_TEAM,
+    RWLS_EXCHANGE_TEAM
+} RwlsTeamPolicy;
+
 static ProgressiveNativeFeasibilityJumpStatus rwls_improve(
-    int ranks,
+    int ranks, RwlsTeamPolicy policy,
     const ProgressiveNativeMaster *master,
     int incumbent_cardinality,
     const int *incumbent_columns,
@@ -2441,6 +2596,10 @@ static ProgressiveNativeFeasibilityJumpStatus rwls_improve(
             &worker_bytes
         )
     ) {
+        return PROGRESSIVE_NATIVE_FEASIBILITY_JUMP_OUT_OF_MEMORY;
+    }
+    if (policy == RWLS_EXCHANGE_TEAM && !checked_add_u64(&worker_bytes,
+            (uint64_t)master->words * 2 * sizeof(uint64_t))) {
         return PROGRESSIVE_NATIVE_FEASIBILITY_JUMP_OUT_OF_MEMORY;
     }
     int physical_thread_count = ccubes_effective_thread_count(
@@ -2570,6 +2729,17 @@ static ProgressiveNativeFeasibilityJumpStatus rwls_improve(
     const int resident = 1 + (family_count - 1) / ranks;
     FeasibilityJumpWorker *workers = rwls_make_workers(master, &incidence, family_count,
         0, resident, selected_capacity, incumbent_cardinality, true);
+    if (policy == RWLS_EXCHANGE_TEAM && workers) {
+        for (int family = 0; family < family_count; family++) {
+            workers[family].state.exchange_scratch =
+                calloc((size_t)master->words, 2 * sizeof(uint64_t));
+            if (!workers[family].state.exchange_scratch) {
+                rwls_free_workers(workers, family_count);
+                workers = NULL;
+                break;
+            }
+        }
+    }
     int *best = malloc((size_t)incumbent_cardinality * sizeof(int));
     RwlsMpiTeam *mpi_team = NULL;
 #ifdef CCUBES_DISCOVERY_MPI
@@ -2695,9 +2865,11 @@ static ProgressiveNativeFeasibilityJumpStatus rwls_improve(
                     improved_at - started;
                 fprintf(
                     stderr,
-                    "CCUBES_RWLS_SUSTAINED_IMPROVEMENT cover=%d seconds=%.3f\n",
+                    "CCUBES_RWLS_SUSTAINED_IMPROVEMENT cover=%d seconds=%.3f%s\n",
                     best_cardinality,
-                    (double)(improved_at - started) / 1e9
+                    (double)(improved_at - started) / 1e9,
+                    policy == RWLS_EXCHANGE_TEAM ? " team=r4" :
+                    policy == RWLS_CURRENT_TEAM ? " team=rwls" : ""
                 );
             }
         }
@@ -2720,6 +2892,110 @@ static ProgressiveNativeFeasibilityJumpStatus rwls_improve(
     return PROGRESSIVE_NATIVE_FEASIBILITY_JUMP_OK;
 }
 
+#if defined(HAVE_OPENMP) || defined(HAVE_PTHREAD)
+typedef struct {
+    const ProgressiveNativeMaster *master;
+    int start_size;
+    const int *start;
+    ProgressiveNativeFeasibilityJumpOptions options;
+    int *cover;
+    int size;
+    ProgressiveNativeFeasibilityJumpStats stats;
+    ProgressiveNativeFeasibilityJumpStatus status;
+} RwlsLocalTeam;
+
+static void run_independent_teams(uint64_t begin, uint64_t end, uint64_t stride,
+    int worker_id, int worker_count, void *data) {
+    (void)worker_id;
+    (void)worker_count;
+    RwlsLocalTeam *teams = data;
+#ifdef HAVE_OPENMP
+    /* Each outer task controls its own inner two-worker region. */
+    int previous_levels = omp_get_max_active_levels();
+    int team_level = omp_get_active_level() + 1;
+    if (previous_levels < team_level) omp_set_max_active_levels(team_level);
+#endif
+    for (uint64_t i = begin; i < end; i += stride) {
+        RwlsLocalTeam *team = &teams[i];
+        team->status = rwls_improve(1, i ? RWLS_EXCHANGE_TEAM : RWLS_CURRENT_TEAM, team->master, team->start_size,
+            team->start, &team->options, &team->cover, &team->size, &team->stats);
+    }
+#ifdef HAVE_OPENMP
+    if (previous_levels < team_level) omp_set_max_active_levels(previous_levels);
+#endif
+}
+
+/* Both searches start at the caller's incumbent and use the same absolute
+   deadline. Keep path diagnostics for the returned cover and account for
+   the work and storage of both teams. Prefer ordinary RWLS on a tie. */
+static bool try_independent_teams(const ProgressiveNativeMaster *master,
+    int start_size, const int *start, const ProgressiveNativeFeasibilityJumpOptions *options,
+    int **cover, int *size, ProgressiveNativeFeasibilityJumpStats *stats) {
+    RwlsLocalTeam teams[2] = {0};
+    uint64_t started = jump_monotonic_nanoseconds();
+    for (int i = 0; i < 2; i++) {
+        teams[i].master = master;
+        teams[i].start_size = start_size;
+        teams[i].start = start;
+        teams[i].options = *options;
+        teams[i].options.requested_threads = 2;
+        teams[i].options.logical_family_count = 12;
+        teams[i].options.memory_budget_bytes /= 2; /* Zero means unlimited. */
+    }
+    if (!ccubes_parallel_for(0, 2, 2, false, run_independent_teams, teams)) return false;
+    bool current_ok = teams[0].status == PROGRESSIVE_NATIVE_FEASIBILITY_JUMP_OK;
+    bool exchange_ok = teams[1].status == PROGRESSIVE_NATIVE_FEASIBILITY_JUMP_OK;
+    if (!current_ok && !exchange_ok) return false;
+    int winner = !current_ok || (exchange_ok && teams[1].size < teams[0].size);
+    *cover = teams[winner].cover;
+    *size = teams[winner].size;
+    *stats = teams[winner].stats;
+    free(teams[1 - winner].cover);
+    if (current_ok && exchange_ok) {
+        const ProgressiveNativeFeasibilityJumpStats *other = &teams[1 - winner].stats;
+        if (other->best_uncovered_rows < stats->best_uncovered_rows) {
+            stats->best_failed_witness_row = other->best_failed_witness_row;
+            stats->best_failed_selection_signature = other->best_failed_selection_signature;
+        }
+        merge_worker_stats(stats, other);
+        stats->threads_used += other->threads_used;
+        stats->logical_family_states += other->logical_family_states;
+        stats->proposed_family_states += other->proposed_family_states;
+        stats->work_admitted_family_states += other->work_admitted_family_states;
+        stats->allocated_bytes += other->allocated_bytes;
+        stats->shared_allocated_bytes += other->shared_allocated_bytes;
+        stats->adaptive_rounds += other->adaptive_rounds;
+        stats->work_epochs += other->work_epochs;
+        stats->productive_epoch_extensions += other->productive_epoch_extensions;
+        stats->restart_families += other->restart_families;
+        stats->scheduled_iterations += other->scheduled_iterations;
+        stats->fixed_restart_families += other->fixed_restart_families;
+        stats->soft_restart_families += other->soft_restart_families;
+        stats->fixed_iterations += other->fixed_iterations;
+        stats->soft_iterations += other->soft_iterations;
+        stats->fixed_successful_candidates += other->fixed_successful_candidates;
+        stats->soft_successful_candidates += other->soft_successful_candidates;
+        stats->packed_incidence_invocations += other->packed_incidence_invocations;
+        stats->dense_incidence_invocations += other->dense_incidence_invocations;
+        stats->patience_reached &= other->patience_reached;
+        if (other->maximum_row_penalty > stats->maximum_row_penalty)
+            stats->maximum_row_penalty = other->maximum_row_penalty;
+        if (other->maximum_uncovered_gain > stats->maximum_uncovered_gain)
+            stats->maximum_uncovered_gain = other->maximum_uncovered_gain;
+        if (other->maximum_private_loss > stats->maximum_private_loss)
+            stats->maximum_private_loss = other->maximum_private_loss;
+        if (other->maximum_timestamp > stats->maximum_timestamp)
+            stats->maximum_timestamp = other->maximum_timestamp;
+        if (other->maximum_worker_distinct_selected_columns > stats->maximum_worker_distinct_selected_columns)
+            stats->maximum_worker_distinct_selected_columns = other->maximum_worker_distinct_selected_columns;
+        if (other->per_family_allocated_bytes > stats->per_family_allocated_bytes)
+            stats->per_family_allocated_bytes = other->per_family_allocated_bytes;
+    }
+    stats->elapsed_nanoseconds = jump_monotonic_nanoseconds() - started;
+    return true;
+}
+#endif
+
 ProgressiveNativeFeasibilityJumpStatus
 progressive_native_feasibility_jump_improve(
     const ProgressiveNativeMaster *master,
@@ -2734,13 +3010,26 @@ progressive_native_feasibility_jump_improve(
 #ifdef CCUBES_DISCOVERY_MPI
     ranks = ccubes_mpi_rwls_ranks();
 #endif
-    ProgressiveNativeFeasibilityJumpStatus status = rwls_improve(ranks, master,
+#if defined(HAVE_OPENMP) || defined(HAVE_PTHREAD)
+    if (ranks == 1 && options && selected_columns && cardinality && stats &&
+        options->budget_mode == PROGRESSIVE_RWLS_BUDGET_WALL &&
+        options->worker_policy == PROGRESSIVE_RWLS_WORKER_MIXED &&
+        options->mixed_soft_worker_divisor == 4 &&
+        (!options->logical_family_count || options->logical_family_count == 12) &&
+        options->memory_budget_bytes != 1 &&
+        ccubes_effective_thread_count(options->requested_threads) == 4 &&
+        try_independent_teams(master, incumbent_cardinality, incumbent_columns, options,
+            selected_columns, cardinality, stats)) {
+        return PROGRESSIVE_NATIVE_FEASIBILITY_JUMP_OK;
+    }
+#endif
+    ProgressiveNativeFeasibilityJumpStatus status = rwls_improve(ranks, RWLS_SINGLE_TEAM, master,
         incumbent_cardinality, incumbent_columns, options, selected_columns, cardinality, stats);
     /* Distributed setup may require a chart copy which exceeds one node's budget.
        Allocation failures occur before the first search round. */
     if (ranks > 1 && (status == PROGRESSIVE_NATIVE_FEASIBILITY_JUMP_MEMORY_LIMIT ||
                       status == PROGRESSIVE_NATIVE_FEASIBILITY_JUMP_OUT_OF_MEMORY)) {
-        status = rwls_improve(1, master, incumbent_cardinality, incumbent_columns,
+        status = rwls_improve(1, RWLS_SINGLE_TEAM, master, incumbent_cardinality, incumbent_columns,
             options, selected_columns, cardinality, stats);
     }
     return status;

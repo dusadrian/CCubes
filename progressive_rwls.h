@@ -51,7 +51,10 @@ typedef struct {
     /* Zero: chart/incumbent-sized policy cohorts, limited by the work budget
        at the requested depth. Native IPC may spread those steps across extra
        families before applying the memory limit. Positive: exact family count
-       (the shared work cap still applies). */
+       (the shared work cap still applies). In four-worker, single-rank wall
+       searches with the default mixed policy, zero or twelve requests two
+       independent two-worker teams with twelve families each. Each team
+       receives half the search memory budget and the same deadline. */
     int logical_family_count;
     int tabu_tenure;
     int mixed_soft_worker_divisor;
