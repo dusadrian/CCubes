@@ -2300,14 +2300,16 @@ static ProgressiveCoverStatus apply_native_repair(
             candidate
         );
     }
-    const bool sideways =
-        false;
+    const bool literal_improvement =
+        repair_cardinality == incumbent_before &&
+        native_solution_literal_count(master->ninputs, repair_cardinality, candidate) <
+        native_solution_literal_count(master->ninputs, incumbent_before, result->solution);
     const char *outcome =
         repair_cardinality < incumbent_before
             ? "improved"
             : (
-                sideways
-                    ? "sideways"
+                literal_improvement
+                    ? "fewer-literals"
                     : (
                         repair_cardinality == incumbent_before
                             ? "equal"
@@ -2326,7 +2328,7 @@ static ProgressiveCoverStatus apply_native_repair(
         "lagrangian_columns=%d "
         "fallback=%s fallback_columns=%d pruned=%d "
         "returned=%d result=%s signature=%016" PRIx64 " "
-        "prepare_seconds=%.6f solve_seconds=%.6f\n",
+        "prepare_seconds=%.6f solve_seconds=%.6f split_join_proved=%s\n",
         plan->neighborhood,
         incumbent_before,
         plan->destroyed_count,
@@ -2350,13 +2352,14 @@ static ProgressiveCoverStatus apply_native_repair(
         outcome,
         candidate_signature,
         (double)prepare_nanoseconds / 1e9,
-        (double)solve_nanoseconds / 1e9
+        (double)solve_nanoseconds / 1e9,
+        repair_stats.split_join_proved ? "yes" : "no"
     );
     if (
         repair_cardinality > incumbent_before ||
         (
             repair_cardinality == incumbent_before &&
-            !sideways
+            !literal_improvement
         )
     ) {
         result->native_repair_rejections++;
@@ -2384,7 +2387,7 @@ static ProgressiveCoverStatus apply_native_repair(
         free(repair_indices);
         return status;
     }
-    if (sideways) {
+    if (literal_improvement) {
         result->native_repair_sideways_moves++;
         if (
             result->native_repair_attempts_since_improvement >

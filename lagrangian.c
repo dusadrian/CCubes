@@ -4332,6 +4332,7 @@ typedef struct {
     double bundle_momentum;
     int stop_at_step_floor;
     int reset_on_continuous_improvement;
+    const struct RepairFinish *repair;
     const PIChartView *polish_chart;
     int bounded_workers;
     bool adaptive_finish;
@@ -4385,6 +4386,7 @@ static void lagr_config_for_effort(LagrangianConfig *cfg, int effort_level) {
     cfg->bundle_momentum = 0.0;
     cfg->stop_at_step_floor = 1;
     cfg->reset_on_continuous_improvement = 0;
+    cfg->repair = NULL;
     cfg->polish_chart = NULL;
     cfg->bounded_workers = 1;
     cfg->adaptive_finish = effort_level == 2;
@@ -4975,6 +4977,61 @@ bool lagrangian_calibrate_multipliers(
 }
 
 /* ---------- Main functions ---------- */
+#include "lagr_split_join_impl.h"
+#include "repair_witness.h"
+
+typedef struct RepairFinish {
+    const PIChartView *chart;
+    const int *literals;
+    const int *seed;
+    int seed_count;
+    bool *split_join_proved;
+} RepairFinish;
+
+static int repair_root_upper(const RepairFinish *repair, const int *solution, int count) {
+    int upper = repair->seed_count;
+    if ((upper <= 0 || count < upper) && cover_is_feasible(repair->chart, solution, count))
+        upper = count;
+    return upper;
+}
+
+static void finish_repair_witness(
+    const RepairFinish *repair, int rows, int cols, int **rc, const int *rn,
+    int **cr, const int *cn, const double *prices, LagrRootBound *proof,
+    int target, int *solution, int *count, double *lower,
+    LagrangianStopReason *reason, uint64_t deadline
+) {
+    if (!cover_is_feasible(repair->chart, solution, *count)) *count = -1;
+    if (repair_witness_preferred(repair->literals, repair->seed, repair->seed_count, solution, *count)) {
+        *count = repair->seed_count;
+        memcpy(solution, repair->seed, (size_t)*count * sizeof(*solution));
+    }
+    if (*count <= 0) return;
+
+    /* The native finish has already had its normal budget. Use the target
+     * from the shared root: native may have closed it with a different cover. */
+    if (target > 0 && !r8_expired(deadline)) {
+        int witness[R8_CORE];
+        if (!proof->valid) lagr_verify_root_bound(proof, rows, cols, cr, cn, prices);
+        int k = r8_target_cover(rows, cols, rc, rn, proof, target,
+                                repair->literals, deadline, witness);
+        if (k > 0 && cover_is_feasible(repair->chart, witness, k)) {
+            /* All solutions of size at most target are represented in this core
+             * (up to equal-cardinality dominance substitutions). */
+            int bound = k <= target ? k : target + 1;
+            if (bound <= *count) {
+                if (repair_witness_preferred(repair->literals, witness, k, solution, *count)) {
+                    memcpy(solution, witness, (size_t)k * sizeof(*solution));
+                    *count = k;
+                }
+                if (bound > *lower) *lower = bound;
+                if (repair->split_join_proved) *repair->split_join_proved = bound == *count;
+            }
+        }
+    }
+    if (*lower == *count) *reason = LAGR_STOP_OPTIMAL;
+}
+
 static void solve_scp_lagrangian_config(
     int rows,
     int cols,
@@ -5953,6 +6010,12 @@ static void solve_scp_lagrangian_config(
         );
     }
 
+    int repair_upper = cfg->repair && rows <= R8_CORE
+        ? repair_root_upper(cfg->repair, solution, best_sol_size) : 0;
+    /* An open root needs a one-fewer decision. A closed root can still
+     * yield a cheaper witness by searching at the proven cardinality. */
+    const int repair_target = repair_upper > bestLB ? repair_upper - 1 : repair_upper;
+
     if (
         cfg->polish_enabled &&
         best_sol_size > 1 &&
@@ -6012,6 +6075,12 @@ static void solve_scp_lagrangian_config(
         if (proved) {
             stop_reason = LAGR_STOP_OPTIMAL;
         }
+    }
+
+    if (cfg->repair) {
+        finish_repair_witness(cfg->repair, rows, cols, rowsCovered, rowsCoveredCount,
+                              colsCovering, colsCoveringCount, t_best, &proof, repair_target,
+                              solution, &best_sol_size, &bestLB, &stop_reason, deadline_nanoseconds);
     }
 
     if (ls_out) {
@@ -6082,7 +6151,8 @@ static void solve_scp_lagrangian_with_deadline(
     const double *initial_multipliers,
     uint64_t deadline_nanoseconds,
     bool native_ipc,
-    int bounded_workers
+    int bounded_workers,
+    const RepairFinish *repair
 ) {
     if (solmin) *solmin = -1;
     const int foundPI = chart ? chart->cols : 0;
@@ -6227,6 +6297,7 @@ static void solve_scp_lagrangian_with_deadline(
 
     LagrangianConfig baseline;
     lagr_config_for_effort(&baseline, effort_level);
+    baseline.repair = repair;
     baseline.adaptive_finish = baseline.adaptive_finish && !native_ipc;
     baseline.bounded_workers = (native_ipc || baseline.adaptive_finish) ? ccubes_thread_count() : bounded_workers;
     if (native_ipc) baseline.polish_chart = chart;
@@ -6711,7 +6782,8 @@ void solve_scp_lagrangian_with_multipliers_and_polish_incumbent(
         initial_multipliers,
         0,
         true,
-        1
+        1,
+        NULL
     );
 }
 
@@ -6744,7 +6816,8 @@ void solve_scp_lagrangian_with_multipliers(
         initial_multipliers,
         0,
         false,
-        1
+        1,
+        NULL
     );
 }
 
@@ -6770,6 +6843,23 @@ void solve_scp_lagrangian(
         NULL,
         0,
         NULL
+    );
+}
+
+/* First-pass unit-cost repair. Literal counts break ties between feasible
+ * witnesses; an optimal result certifies only the residual cube count. */
+void solve_scp_lagrangian_repair(
+    const PIChartView *chart, const double weights[], const int literal_counts[],
+    const int incumbent[], int incumbent_count, int *solution, int *solmin,
+    bool *split_join_proved, uint64_t deadline_nanoseconds
+) {
+    if (split_join_proved) *split_join_proved = false;
+    RepairFinish repair = {chart, literal_counts, incumbent, 0, split_join_proved};
+    if (literal_counts && cover_is_feasible(chart, incumbent, incumbent_count))
+        repair.seed_count = incumbent_count;
+    solve_scp_lagrangian_with_deadline(
+        chart, weights, solution, solmin, 0, NULL, 0, false, NULL, 0, NULL, 0, NULL,
+        deadline_nanoseconds, false, ccubes_thread_count(), literal_counts ? &repair : NULL
     );
 }
 
@@ -6800,7 +6890,8 @@ void solve_scp_lagrangian_until(
         NULL,
         deadline_nanoseconds,
         false,
-        ccubes_thread_count()
+        ccubes_thread_count(),
+        NULL
     );
 }
 

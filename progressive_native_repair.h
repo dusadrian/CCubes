@@ -49,6 +49,7 @@ typedef struct {
     bool lagrangian_completed;
     bool lagrangian_proved_optimal;
     bool lagrangian_strong_retry;
+    bool split_join_proved; /* Minimum count within the frozen repair. */
     bool greedy_fallback_used;
     bool deadline_reached;
 } ProgressiveNativeRepairStats;

@@ -231,6 +231,14 @@ void solve_scp_lagrangian(
  * CLOCK_MONOTONIC timestamp in nanoseconds, or zero for no limit.
  * A feasible incumbent found before the deadline is returned normally.
  */
+/* First-pass unit-cost repair. Literal counts break ties between feasible
+ * witnesses; an optimal result certifies only the residual cube count. */
+void solve_scp_lagrangian_repair(
+    const PIChartView *chart, const double weights[], const int literal_counts[],
+    const int incumbent[], int incumbent_count, int *solution, int *solmin,
+    bool *split_join_proved, uint64_t deadline_nanoseconds
+);
+
 void solve_scp_lagrangian_until(
     const PIChartView *chart,
     const double weights[],

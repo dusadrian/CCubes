@@ -7,6 +7,8 @@
 */
 
 #include "progressive_native_repair.h"
+#include "cover_validation.h"
+#include "repair_witness.h"
 
 #include <float.h>
 #include <stddef.h>
@@ -452,18 +454,33 @@ static bool solve_residual_lagrangian(
         .rows = *uncovered,
         .cols = candidate_count
     };
+    int *literals = master->patterns ? malloc((size_t)candidate_count * sizeof(int)) : NULL;
+    int *seed = malloc((size_t)plan->incumbent_cardinality * sizeof(int));
+    int seed_count = 0;
+    if (literals) {
+        for (int j = 0; j < candidate_count; ++j) {
+            const int *pattern = master->patterns + (size_t)column_map[j] * master->ninputs;
+            literals[j] = 0;
+            for (int i = 0; i < master->ninputs; ++i) literals[j] += pattern[i] != 0;
+        }
+    }
+    if (seed && literals) {
+        for (int i = 0; i < plan->incumbent_cardinality; ++i) {
+            if (!plan->destroyed[i]) continue;
+            int id = plan->incumbent_columns[i], lo = 0, hi = candidate_count;
+            while (lo < hi) {
+                int mid = lo + (hi - lo) / 2;
+                if (column_map[mid] < id) lo = mid + 1;
+                else hi = mid;
+            }
+            if (lo < candidate_count && column_map[lo] == id) seed[seed_count++] = lo;
+        }
+    }
     int repair_cardinality = -1;
-    solve_scp_lagrangian_until(
-        &chart,
-        column_weights,
-        repair_solution,
-        &repair_cardinality,
-        0,
-        NULL,
-        0,
-        false,
-        deadline_nanoseconds
-    );
+    solve_scp_lagrangian_repair(&chart, column_weights, literals, seed, seed_count,
+                                repair_solution, &repair_cardinality,
+                                stats ? &stats->split_join_proved : NULL, deadline_nanoseconds);
+    free(seed);
     LagrangianStats solver_stats = *lagrangian_last_stats();
     if (solver_stats.stop_reason == LAGR_STOP_DEADLINE && stats) {
         stats->deadline_reached = true;
@@ -502,23 +519,20 @@ static bool solve_residual_lagrangian(
             ) {
                 stats->deadline_reached = true;
             }
-            if (
-                strong_cardinality > 0 &&
-                (
-                    strong_cardinality < repair_cardinality ||
-                    (
-                        strong_cardinality == repair_cardinality &&
-                        strong_stats.best_lb >= solver_stats.best_lb
-                    )
-                )
-            ) {
-                repair_cardinality = strong_cardinality;
-                memcpy(
-                    repair_solution,
-                    strong_solution,
-                    (size_t)strong_cardinality * sizeof(int)
-                );
-                solver_stats = strong_stats;
+            if (cover_is_feasible(&chart, strong_solution, strong_cardinality)) {
+                int bound = solver_stats.best_lb > strong_stats.best_lb
+                    ? solver_stats.best_lb : strong_stats.best_lb;
+                if (repair_witness_preferred(literals, strong_solution, strong_cardinality,
+                                             repair_solution, repair_cardinality)) {
+                    repair_cardinality = strong_cardinality;
+                    memcpy(repair_solution, strong_solution, (size_t)strong_cardinality * sizeof(int));
+                    solver_stats = strong_stats;
+                }
+                solver_stats.best_lb = bound;
+                if (bound >= 0 && bound <= repair_cardinality) {
+                    solver_stats.gap = repair_cardinality - bound;
+                    if (!solver_stats.gap) solver_stats.stop_reason = LAGR_STOP_OPTIMAL;
+                }
             }
             if (stats) stats->lagrangian_strong_retry = true;
             free(strong_solution);
@@ -535,6 +549,7 @@ static bool solve_residual_lagrangian(
             solver_stats.gap == 0 &&
             solver_stats.stop_reason == LAGR_STOP_OPTIMAL;
     }
+    free(literals);
     const int count_before = *count;
     bool solved = repair_cardinality > 0;
     if (solved) {
