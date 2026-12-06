@@ -41,6 +41,14 @@ typedef enum {
     PROGRESSIVE_RWLS_SHARED_CACHE_WINDOWS_API
 } ProgressiveRWLSSharedCacheSource;
 
+/* Optional process-local observations used by independent recovery groups. */
+typedef struct {
+    void *context;
+    bool (*pause)(void *);
+    void (*one_short)(void *, const int *, int, int);
+    void (*improved)(void *, const int *, int);
+} ProgressiveRWLSObserver;
+
 typedef struct {
     uint64_t steps_per_family;
     /* Shared first-round iteration limit in work mode. Zero uses only the
@@ -79,6 +87,7 @@ typedef struct {
     /* Widen automatic native IPC recovery to the executor team, sharing
        the existing round allowance among independent restart families. */
     bool parallelize_automatic_families;
+    const ProgressiveRWLSObserver *observer;
 } ProgressiveNativeFeasibilityJumpOptions;
 
 typedef struct {

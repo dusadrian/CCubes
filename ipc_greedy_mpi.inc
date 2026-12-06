@@ -111,6 +111,81 @@ void ccubes_mpi_exact_start(void) {
 
 /* Only rank zero's main thread can issue commands to the follower loop. */
 static _Thread_local int discovery_ranks;
+#ifdef CCUBES_RWLS_PORTFOLIO
+extern int ccubes_portfolio_cpu_ids(int *, int);
+extern int ccubes_portfolio_bind_rank(const int *, int);
+static int portfolio_thread_limit, portfolio_capacity;
+int ccubes_mpi_portfolio_threads(void) { return portfolio_thread_limit; }
+int ccubes_mpi_portfolio_capacity(void) { return portfolio_capacity; }
+
+/* Count each available CPU once on its host, including overlapping rank masks.
+   Block-bound Slurm tasks retain their exact CPU sets. */
+static void portfolio_discover_capacity(void) {
+    MPI_Comm node;
+    MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, 0, MPI_INFO_NULL, &node);
+    int local_rank, peers;
+    MPI_Comm_rank(node, &local_rank);
+    MPI_Comm_size(node, &peers);
+    int count = ccubes_portfolio_cpu_ids(NULL, 0), width = count, known = count != 0;
+    MPI_Allreduce(MPI_IN_PLACE, &width, 1, MPI_INT, MPI_MAX, node);
+    MPI_Allreduce(MPI_IN_PLACE, &known, 1, MPI_INT, MPI_MIN, node);
+    if (known) {
+        int *all = calloc((size_t)width * peers, sizeof(int)),
+            *ids = calloc((size_t)width, sizeof(int));
+        int ok = all && ids;
+        if (ok) {
+            for (int i = 0; i < width; i++)
+                ids[i] = -1;
+            ok = ccubes_portfolio_cpu_ids(ids, width) == count;
+        }
+        MPI_Allreduce(MPI_IN_PLACE, &ok, 1, MPI_INT, MPI_MIN, node);
+        if (ok) {
+            MPI_Allgather(ids, width, MPI_INT, all, width, MPI_INT, node);
+            int maximum = -1;
+            for (size_t i = 0; i < (size_t)peers * width; i++)
+                if (all[i] > maximum)
+                    maximum = all[i];
+            int *next = calloc(peers, sizeof(int));
+            ok = next != NULL;
+            if (ok) {
+                int take = 0, rotation = 0;
+                for (int cpu = 0; cpu <= maximum; cpu++) {
+                    int owner = -1;
+                    for (int j = 0; j < peers; j++) {
+                        int rank = (rotation + j) % peers;
+                        const int *list = all + (size_t)rank * width;
+                        while (next[rank] < width && list[next[rank]] >= 0 &&
+                               list[next[rank]] < cpu)
+                            next[rank]++;
+                        if (next[rank] < width && list[next[rank]] == cpu) {
+                            owner = rank;
+                            break;
+                        }
+                    }
+                    if (owner >= 0) {
+                        rotation = (owner + 1) % peers;
+                        if (owner == local_rank)
+                            ids[take++] = cpu;
+                    }
+                }
+                portfolio_thread_limit = ccubes_portfolio_bind_rank(ids, take);
+            }
+            free(next);
+        }
+        free(all);
+        free(ids);
+    } else
+        portfolio_thread_limit = ccubes_available_thread_count() / peers;
+    MPI_Comm_free(&node);
+    int groups = portfolio_thread_limit / 4;
+    MPI_Allreduce(&groups, &portfolio_capacity, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+}
+void ccubes_mpi_portfolio_start(void) {
+    GreedyMPIWork marker = {.candidates = -4};
+    greedy_mpi_bcast(&marker, 1, sizeof(marker));
+}
+extern void ccubes_mpi_portfolio_follow(void);
+#endif
 int ccubes_mpi_rwls_ranks(void) {
     return discovery_ranks > 0 ? discovery_ranks : 1;
 }
@@ -135,6 +210,12 @@ static void greedy_mpi_follow(int rank, int size) {
         GreedyMPIWork job;
         greedy_mpi_bcast(&job, 1, sizeof(job));
         if (!job.candidates) break;
+#ifdef CCUBES_RWLS_PORTFOLIO
+        if (job.candidates == -4) {
+            ccubes_mpi_portfolio_follow();
+            continue;
+        }
+#endif
         if (job.candidates == -3) {
             ccubes_mpi_rwls_follow();
             continue;
@@ -243,6 +324,9 @@ int main(int argc, char **argv) {
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
     MPI_Comm_size(MPI_COMM_WORLD, &size);
     greedy_mpi_require(size >= 1 && provided >= MPI_THREAD_FUNNELED);
+#ifdef CCUBES_RWLS_PORTFOLIO
+    if(size>1)portfolio_discover_capacity();
+#endif
     int status = 0;
     if (rank == 0) {
         discovery_ranks = size;

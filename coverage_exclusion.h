@@ -25,7 +25,7 @@ static inline uint64_t coverage_exclusion_hash(const uint64_t *coverage, int wor
 static inline int coverage_exclusion_init(CoverageExclusion *index,
                                           const uint64_t *coverage, int count, int words)
 {
-    *index = (CoverageExclusion){.coverage = coverage, .count = count, .words = words};
+    *index = (CoverageExclusion){.coverage = coverage, .words = words, .count = count};
     if (!count) return 1;
     if (!coverage || count < 0 || words <= 0) return 0;
     size_t capacity = 2;
@@ -34,7 +34,7 @@ static inline int coverage_exclusion_init(CoverageExclusion *index,
         capacity *= 2;
     }
     if (capacity > SIZE_MAX / sizeof(int)) return 0;
-    index->slots = malloc(capacity * sizeof(int));
+    index->slots = (int *)malloc(capacity * sizeof(int));
     if (!index->slots) return 0;
     index->capacity = capacity;
     for (size_t i = 0; i < capacity; ++i) index->slots[i] = -1;

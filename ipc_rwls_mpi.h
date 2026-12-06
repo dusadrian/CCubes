@@ -4,6 +4,8 @@
 
 int ccubes_mpi_rwls_ranks(void);
 void ccubes_mpi_rwls_start(void);
+int ccubes_mpi_portfolio_capacity(void);
+int ccubes_mpi_portfolio_threads(void);
 void ccubes_mpi_rwls_follow(void);
 
 #endif

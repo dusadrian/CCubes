@@ -67,6 +67,14 @@ Reweighted local search also uses the discovery MPI ranks. Each restart family s
 
 In the pthread-enabled MPI build, ranks also share branches of the ordinary native IPC fallback. Each rank can give its branches to local workers. The native master shares one node allowance across ranks, local workers, targets and portfolio profiles. Warm search also draws from that allowance. With `--ipc-effort 1` the starting allowance is 400,000 visits. Use `--ipc-fallback-nodes 400000` to keep it fixed. The coordinator validates a returned cover and records an incomplete search when a limit interrupts exploration. The `CCUBES_MPI_FALLBACK` log gives the target, participating ranks and workers, remaining allowance, visits and outcome.
 
+### Automatic four-worker groups in terminal recovery
+
+Native IPC switches to independent four-worker groups when the allocation can run at least 32 complete groups (128 workers). The first 32 alternate between uninterrupted mixed search and one-row pricing. Each mixed group runs two current RWLS workers and two R4 coupled-exchange workers, with twelve restarts for each team. A pricing group uses the same search until it observes a solution one cube below its incumbent that misses exactly one ON row. It can then spend part of its own remaining time generating and validating new columns, and resume on its private enlarged pool.
+
+With 64 groups (256 workers), 16 run uninterrupted mixed search, 16 use four current RWLS workers, and 32 use one-row pricing. Each additional block of 64 groups repeats that allocation. The coordinator chooses the smallest returned cover, breaking equal cube counts by literal count. It validates the winning cube patterns against the original ON and OFF rows before accepting them. A feasible result establishes an upper bound on the minimum cover size.
+
+The default terminal portfolio gets up to 30 seconds. An existing recovery deadline or explicit terminal reserve governs the time available. Pricing, restarting and acceptance of local improvements share that clock. The native build requires a C++17 compiler for the group implementation. On CARC, either allocate one rank per node with 64 workers, or sixteen ranks per node with four workers each. Set `OMP_NUM_THREADS` to the cores per rank and use Slurm core binding. The `CCUBES_RWLS_PORTFOLIO` summary reports active groups, roles, pricing triggers, and the initial and final cube counts.
+
 ## Distributed systematic search
 
 Build with an MPI compiler wrapper and run one process per node. Give each process the cores assigned on that node. The coordinator gathers each completed generation level, solves its output charts and writes the PLA. All processes must read the same input and checkpoint files.

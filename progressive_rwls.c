@@ -1520,6 +1520,7 @@ static uint64_t selected_state_signature(
 }
 
 static void note_best_failed_state(
+    const ProgressiveNativeFeasibilityJumpOptions *options,
     const FeasibilityJumpState *state,
     int target,
     ProgressiveNativeFeasibilityJumpStats *stats
@@ -1533,6 +1534,8 @@ static void note_best_failed_state(
         return;
     }
     stats->best_uncovered_rows = state->uncovered_rows;
+    if (state->uncovered_rows == 1 && options->observer)
+        options->observer->one_short(options->observer->context, state->selected_list, target, state->uncovered_list[0]);
     stats->best_failed_witness_row = state->uncovered_rows == 1
         ? state->uncovered_list[0]
         : -1;
@@ -1707,7 +1710,7 @@ static bool search_target_rwls(
     state->timestamp[first_drop] = ++state->rwls_step;
     stats->remove_moves++;
     stats->restarts++;
-    note_best_failed_state(state, target, stats);
+    note_best_failed_state(options, state, target, stats);
     if (state->uncovered_rows == 0) {
         return collect_selection(state, candidate) == target;
     }
@@ -1719,7 +1722,8 @@ static bool search_target_rwls(
         if (
             options->budget_mode == PROGRESSIVE_RWLS_BUDGET_WALL &&
             (step & UINT64_C(31)) == 0 &&
-            jump_deadline_reached(options->deadline_nanoseconds)
+            (jump_deadline_reached(options->deadline_nanoseconds) ||
+             (options->observer && options->observer->pause(options->observer->context)))
         ) {
             stats->deadline_reached = true;
             break;
@@ -1742,7 +1746,7 @@ static bool search_target_rwls(
                         collect_selection(state, candidate) == target;
                 }
                 raise_uncovered_penalties(state, stats);
-                note_best_failed_state(state, target, stats);
+                note_best_failed_state(options, state, target, stats);
                 continue;
             }
         }
@@ -1781,7 +1785,7 @@ static bool search_target_rwls(
                 collect_selection(state, candidate) == target;
         }
         raise_uncovered_penalties(state, stats);
-        note_best_failed_state(state, target, stats);
+        note_best_failed_state(options, state, target, stats);
     }
     return false;
 }
@@ -1817,7 +1821,8 @@ static bool search_target_soft_pressure(
         if (
             options->budget_mode == PROGRESSIVE_RWLS_BUDGET_WALL &&
             (step & UINT64_C(31)) == 0 &&
-            jump_deadline_reached(options->deadline_nanoseconds)
+            (jump_deadline_reached(options->deadline_nanoseconds) ||
+             (options->observer && options->observer->pause(options->observer->context)))
         ) {
             stats->deadline_reached = true;
             break;
@@ -1858,7 +1863,7 @@ static bool search_target_soft_pressure(
             ) {
                 return collect_selection(state, candidate) == target;
             }
-            note_best_failed_state(state, target, stats);
+            note_best_failed_state(options, state, target, stats);
             continue;
         }
 
@@ -1889,7 +1894,7 @@ static bool search_target_soft_pressure(
                 options->tabu_tenure
             );
             stats->remove_moves++;
-            note_best_failed_state(state, target, stats);
+            note_best_failed_state(options, state, target, stats);
             continue;
         }
         if (add_score <= 0 && remove_score <= 0) {
@@ -1904,7 +1909,7 @@ static bool search_target_soft_pressure(
                 options->tabu_tenure
             );
             stats->remove_moves++;
-            note_best_failed_state(state, target, stats);
+            note_best_failed_state(options, state, target, stats);
             continue;
         }
         add_column(state, add);
@@ -1917,7 +1922,7 @@ static bool search_target_soft_pressure(
         if (state->selected_columns > stats->maximum_selected_columns) {
             stats->maximum_selected_columns = state->selected_columns;
         }
-        note_best_failed_state(state, target, stats);
+        note_best_failed_state(options, state, target, stats);
     }
     return false;
 }
@@ -2358,7 +2363,8 @@ static bool search_target_adaptive(
         }
         if (
             options->budget_mode == PROGRESSIVE_RWLS_BUDGET_WALL &&
-            jump_deadline_reached(options->deadline_nanoseconds)
+            (jump_deadline_reached(options->deadline_nanoseconds) ||
+             (options->observer && options->observer->pause(options->observer->context)))
         ) {
             stats->deadline_reached = true;
             break;
@@ -2856,6 +2862,8 @@ static ProgressiveNativeFeasibilityJumpStatus rwls_improve(
                 workers[0].candidate,
                 (size_t)best_cardinality * sizeof(int)
             );
+            if (options->observer)
+                options->observer->improved(options->observer->context, best, best_cardinality);
             stats->targets_improved++;
             stats->final_cardinality = best_cardinality;
             if (options->sustained_until_deadline) {
@@ -2993,6 +3001,22 @@ static bool try_independent_teams(const ProgressiveNativeMaster *master,
     }
     stats->elapsed_nanoseconds = jump_monotonic_nanoseconds() - started;
     return true;
+}
+#endif
+
+#ifdef CCUBES_RWLS_PORTFOLIO
+#include "ipc_rwls_portfolio.h"
+
+ProgressiveNativeFeasibilityJumpStatus ccubes_rwls_local_group(
+    const ProgressiveNativeMaster *master, int k, const int *start,
+    const ProgressiveNativeFeasibilityJumpOptions *options, bool current_only,
+    int **cover, int *size, ProgressiveNativeFeasibilityJumpStats *stats
+) {
+#if defined(HAVE_PTHREAD) || defined(HAVE_OPENMP)
+    if (!current_only && try_independent_teams(master, k, start, options, cover, size, stats))
+        return PROGRESSIVE_NATIVE_FEASIBILITY_JUMP_OK;
+#endif
+    return rwls_improve(1, RWLS_SINGLE_TEAM, master, k, start, options, cover, size, stats);
 }
 #endif
 

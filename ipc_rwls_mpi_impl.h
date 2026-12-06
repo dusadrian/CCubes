@@ -177,6 +177,7 @@ static void rwls_mpi_dispatch(RwlsMpiTeam *team, FeasibilityJumpParallelContext 
                           .steps = parallel->steps_per_family,
                           .extra = parallel->extra_steps,
                           .options = parallel->options};
+    round.options.observer = NULL; /* Process-local observers never cross ranks. */
     uint64_t deadline = round.options.deadline_nanoseconds;
     /* Monotonic epochs differ between machines. Transmit a remaining interval. */
     if (deadline) {

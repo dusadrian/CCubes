@@ -1629,6 +1629,10 @@ static const char *native_feasibility_jump_status_name(
     return "unknown";
 }
 
+#ifdef CCUBES_RWLS_PORTFOLIO
+#include "ipc_rwls_portfolio.inc"
+#endif
+
 static ProgressiveCoverStatus apply_native_feasibility_jump(
     ProgressiveNativeMaster *master,
     const WeightedMMCSPreparedRows *prepared,
@@ -1638,6 +1642,7 @@ static ProgressiveCoverStatus apply_native_feasibility_jump(
     NativeFeasibilityJumpGate *gate,
     int **selected,
     int *selected_cardinality,
+    bool terminal,
     bool sustained,
     double sustained_patience_seconds
 ) {
@@ -1659,6 +1664,19 @@ static ProgressiveCoverStatus apply_native_feasibility_jump(
         );
         return PROGRESSIVE_COVER_OK;
     }
+#ifdef CCUBES_RWLS_PORTFOLIO
+    if (terminal) {
+        const bool reserved = sustained || (bounded_recovery && options->native_terminal_reserve_seconds > 0);
+        const double seconds = reserved ? options->native_terminal_reserve_seconds :
+            (options->native_feasibility_jump_work_budget ? 30.0 : options->native_feasibility_jump_seconds);
+        uint64_t stop = native_deadline_after_seconds(now, seconds);
+        if (deadline && deadline < stop) stop = deadline;
+        bool ran = false;
+        ProgressiveCoverStatus status = terminal_portfolio(master, prepared, options, result, stop,
+            sustained ? sustained_patience_seconds : 0, selected, selected_cardinality, &ran);
+        if (ran || status != PROGRESSIVE_COVER_OK) return status;
+    }
+#endif
     if (native_bound_is_fresh(master, result) && result->restricted_master_optimal) {
         if (gate) gate->skipped_optimal++;
         fprintf(
@@ -2078,6 +2096,7 @@ static ProgressiveCoverStatus observe_native_adaptive_phase(
             jump_gate,
             selected,
             selected_cardinality,
+            false,
             false,
             0.0
         );
@@ -3803,7 +3822,7 @@ resume_native_pricing:
         feasibility_jump_gate.bounded_recovery = true;
         status = apply_native_feasibility_jump(
             &master, &prepared, options, result, recovery_deadline,
-            &feasibility_jump_gate, &selected, &selected_cardinality, false, 0.0);
+            &feasibility_jump_gate, &selected, &selected_cardinality, true, false, 0.0);
         if (status != PROGRESSIVE_COVER_OK) goto cleanup;
         if (result->native_feasibility_jump_deadline_reached) {
             /* Admission can stop just short of the deadline. This is still
@@ -3917,6 +3936,7 @@ resume_native_pricing:
         &feasibility_jump_gate,
         &selected,
         &selected_cardinality,
+        !final_deadline_renewed || options->greedy_single_pricing_batch || native_deadline_reached(deadline),
         terminal_reserve,
         terminal_patience
     );

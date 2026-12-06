@@ -96,6 +96,14 @@ SRC := binomial.c bounded_mmcs.c ccubes_threads.c certified_stop.c \
   $(WEIGHTED_POLISH_SRC) systematic_certify.c utils.c cli.c \
   runtime_options.c
 OBJ  := $(SRC:.c=.o)
+progressive_greedy_price.o progressive_native_cover.o progressive_rwls.o: CPPFLAGS += -DCCUBES_RWLS_PORTFOLIO
+OBJ += ipc_rwls_group.o
+ifeq ($(UNAME_S),Darwin)
+  LDLIBS += -lc++
+else
+  LDLIBS += -lstdc++
+endif
+
 DEP  := $(OBJ:.o=.d)
 BIN  := ccubes
 
@@ -221,7 +229,10 @@ $(BIN): $(OBJ) .build-config
 	$(CC) $(OBJ) -o $@ $(LDFLAGS) $(LDLIBS)
 
 %.o: %.c
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
+
+ipc_rwls_group.o: ipc_rwls_group.cpp
+	$(CXX) $(CXXFLAGS) -std=c++17 -MMD -MP -c $< -o $@
 
 clean:
 	rm -f $(OBJ) $(DEP) $(BIN) .build-config .build-config.tmp
