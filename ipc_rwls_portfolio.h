@@ -8,9 +8,10 @@ enum { RWLS_PORTFOLIO_MIN_GROUPS = 32, RWLS_GROUP_WORKERS = 4 };
 
 /* Preserve the first 32 roles when more independent groups become available. */
 static inline RwlsGroupRole ccubes_rwls_group_role(int ordinal) {
-    if (ordinal % 2)
-        return RWLS_GROUP_PRICING;
-    return ordinal % 64 < 32 ? RWLS_GROUP_MIXED : RWLS_GROUP_CURRENT;
+    const int slot = ordinal % 64;
+    if (slot < RWLS_PORTFOLIO_MIN_GROUPS)
+        return slot % 2 == 0 ? RWLS_GROUP_MIXED : RWLS_GROUP_PRICING;
+    return slot % 4 == 0 ? RWLS_GROUP_CURRENT : RWLS_GROUP_PRICING;
 }
 
 typedef struct {
