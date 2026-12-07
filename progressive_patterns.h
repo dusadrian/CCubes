@@ -15,4 +15,7 @@ ProgressiveCoverStatus progressive_pattern_cover(const PIstorage *rows,
                                                  const ProgressiveCoverOptions *options,
                                                  ProgressiveCoverResult *result);
 
+void progressive_pattern_joint_finish(PIstorage *outputs, int width, int count,
+                                      const ProgressiveCoverOptions *options);
+
 #endif

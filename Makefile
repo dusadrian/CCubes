@@ -89,7 +89,7 @@ SRC := binomial.c bounded_mmcs.c ccubes_threads.c certified_stop.c \
   lagrangian.c lock_stats.c main.c one_cube.c \
   pool_selection.c prime_check.c \
   progressive_column_pool.c progressive_cover.c progressive_dual_calibration.c \
-  progressive_global_bound.c progressive_greedy_price.c progressive_input.c progressive_patterns.c progressive_literal_polish.c \
+  progressive_global_bound.c progressive_greedy_price.c progressive_input.c progressive_joint_patterns.c progressive_patterns.c progressive_literal_polish.c \
   progressive_native_cover.c progressive_native_exact_price.c progressive_native_master.c progressive_native_phase_policy.c progressive_native_reduce_expand.c \
   progressive_native_repair.c progressive_rwls.c progressive_seed.c progressive_validation.c \
   subsumption_index.c cover_domain.c cover_encoding.c native_sat.c native_sat_verify.c \

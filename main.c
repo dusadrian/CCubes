@@ -29,6 +29,7 @@
 #include "progressive_cover.h"
 #include "progressive_column_pool.h"
 #include "progressive_input.h"
+#include "progressive_patterns.h"
 #include "progressive_rwls.h"
 
 #define CCUBES_AUTO_MMCS_MIN_PROJECTION_TASKS UINT64_C(8192)
@@ -2047,6 +2048,13 @@ int main(int argc, char *argv[])
             cleanup(PInfo, NULL);
             debug_close();
             return 1;
+        }
+        if (noutputs > 1 && !binary_points_supported && heuristic_pattern_supported) {
+            uint64_t joint_start = ccubes_monotonic_nanoseconds();
+            progressive_pattern_joint_finish(PInfo, ninputs, noutputs, &progressive_options);
+            progressive_search_seconds += (ccubes_monotonic_nanoseconds() - joint_start) / 1e9;
+            total_connections = 0;
+            for (int o = 0; o < noutputs; ++o) total_connections += PInfo[o].solmin;
         }
         write_pla_file(DST_FILE, PInfo);
         for (int o = 0; o < noutputs; ++o) {
