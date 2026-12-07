@@ -7,6 +7,7 @@
 */
 
 #include "progressive_patterns.h"
+#include "pattern_coverage.h"
 #include "progressive_native_master.h"
 #include "cover_validation.h"
 #include "gurobi.h"
@@ -254,6 +255,46 @@ static ProgressiveCoverStatus solve_chart(ProgressiveNativeMaster *m,
     return PROGRESSIVE_COVER_OK;
 }
 
+/* The chart incumbent covers all ON patterns. When testing a deletion, only
+ * rows with no remaining whole-pattern owner need a union coverage check.
+ * A failed deletion has a private ON witness which survives later deletions. */
+static int finish_cover(const PIstorage *rows, const ProgressiveNativeMaster *master,
+                        const int *solution, int *selected, int count, uint64_t *covered,
+                        int *overlap, int *point, int *stack) {
+    int remaining = count;
+    for (int c = 0; c < count && remaining > 1; ++c) {
+        int candidate = selected[c];
+        const int *term = master->patterns + (size_t)candidate * rows->inputs;
+        selected[c] = -1;
+        memset(covered, 0, (size_t)master->words * sizeof(*covered));
+        for (int t = 0; t < count; ++t) {
+            if (selected[t] < 0) continue;
+            const uint64_t *column = master->coverage + (size_t)selected[t] * master->words;
+            for (int w = 0; w < master->words; ++w) covered[w] |= column[w];
+        }
+        bool redundant = true;
+        for (int r = 0; r < rows->ON_minterms; ++r) {
+            if (covered[r / 64] & (UINT64_C(1) << (r % 64))) continue;
+            const int *row = rows->ON_set + (size_t)r * rows->inputs;
+            /* Outside the deleted term, coverage cannot have changed. */
+            int i = 0;
+            for (; i < rows->inputs; ++i) {
+                if (row[i] && term[i] && row[i] != term[i]) break;
+                overlap[i] = row[i] ? row[i] : term[i];
+            }
+            if (i == rows->inputs &&
+                uncovered_point(overlap, rows->inputs, solution, count, selected, point, stack,
+                                NULL) != PATTERNS_VALID) {
+                redundant = false;
+                break;
+            }
+        }
+        if (redundant) --remaining;
+        else selected[c] = candidate;
+    }
+    return remaining;
+}
+
 ProgressiveCoverStatus progressive_pattern_cover(const PIstorage *rows,
                                                  const ProgressiveCoverOptions *options,
                                                  ProgressiveCoverResult *result) {
@@ -416,7 +457,9 @@ ProgressiveCoverStatus progressive_pattern_cover(const PIstorage *rows,
             goto done;
         }
     }
-    result->cardinality = count;
+    int finished = finish_cover(rows, &master, result->solution, selected, count, covered,
+                                hull, cube, order);
+    result->cardinality = finished;
     result->incumbent_generation = 1;
     result->incumbent_source = PROGRESSIVE_INCUMBENT_PRICED_MASTER;
     result->stop_reason = PROGRESSIVE_STOP_PATTERN_COVER;
@@ -430,6 +473,7 @@ ProgressiveCoverStatus progressive_pattern_cover(const PIstorage *rows,
                         "model=ternary-patterns\n");
     }
     result->elapsed_seconds = now_seconds() - start;
+    /* Pool warm starts must remain feasible in the whole-pattern chart. */
     for (int k = 0; k <= options->column_pool_snapshot_count; ++k) {
         const char *path = options->column_pool_output_path;
         if (k < options->column_pool_snapshot_count) {
@@ -448,15 +492,26 @@ ProgressiveCoverStatus progressive_pattern_cover(const PIstorage *rows,
             result->column_pool_saved_columns = master.count;
         }
     }
+    if (finished < count) {
+        for (int i = 0; i < width; ++i) {
+            int dest = 0;
+            for (int c = 0; c < count; ++c) {
+                if (selected[c] >= 0) {
+                    result->solution[(size_t)i * finished + dest++] =
+                        result->solution[(size_t)i * count + c];
+                }
+            }
+        }
+    }
     if (options->incumbent_callback &&
-        !options->incumbent_callback(width, count, result->solution, 0, 1,
+        !options->incumbent_callback(width, finished, result->solution, 0, 1,
                                      options->incumbent_callback_data)) {
         status = PROGRESSIVE_COVER_PERSISTENCE_ERROR;
         goto done;
     }
     result->incumbent_valid = true;
-    fprintf(stderr, "CCUBES_IPC_SYMBOLIC on_patterns=%d off_patterns=%d columns=%d cover=%d\n",
-            on.rows, off.rows, master.count, count);
+    fprintf(stderr, "CCUBES_IPC_SYMBOLIC on_patterns=%d off_patterns=%d columns=%d cover=%d chart_cover=%d\n",
+            on.rows, off.rows, master.count, finished, count);
 done:
     if (status != PROGRESSIVE_COVER_OK) {
         free(result->solution);

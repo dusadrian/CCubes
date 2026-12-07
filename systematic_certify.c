@@ -6,7 +6,7 @@
 #include "cover_encoding.h"
 #include "ipc_weighted_cover.h"
 #include "lagrangian.h"
-#include "native_sat_support.h"
+#include "pattern_coverage.h"
 #include "progressive_dual_calibration.h"
 #include "progressive_global_bound.h"
 
@@ -430,48 +430,6 @@ bool systematic_patterns_disjoint(const PIstorage *pi, int inputs, int outputs)
     return true;
 }
 
-typedef enum { PATTERNS_VALID, MISSED_ON, HIT_OFF, CHECK_STOPPED } PatternCheck;
-
-/* Search for an uncovered part of one ON pattern. Split only on a free
- * literal of a compatible term. A term containing the current region
- * discharges that entire branch. The stack stores at most one input per level. */
-static PatternCheck uncovered_point(const int *pattern, int inputs, const int *cover,
-                                    int terms, int *point, int *stack, NsatBudget *b)
-{
-    if (!nsat_copy(b, point, pattern, (size_t)inputs * sizeof(int))) return CHECK_STOPPED;
-    int depth = 0;
-    for (;;) {
-        int split = -1;
-        bool covered = false;
-        for (int t = 0; t < terms; ++t) {
-            int free_input = -1;
-            int i = 0;
-            for (; i < inputs; ++i) {
-                if (!nsat_work(b, 1)) return CHECK_STOPPED;
-                int value = cover[(size_t)i * terms + t];
-                if (!value) continue;
-                if (point[i] && point[i] != value) break;
-                if (!point[i]) free_input = i;
-            }
-            if (i < inputs) continue;
-            if (free_input < 0) { covered = true; break; }
-            split = free_input;
-        }
-        if (!covered) {
-            if (split < 0) {
-                for (int i = 0; i < inputs; ++i) if (!point[i]) point[i] = 1;
-                return MISSED_ON;
-            }
-            stack[depth++] = split;
-            point[split] = 1;
-            continue;
-        }
-        while (depth && point[stack[depth - 1]] == 2) point[stack[--depth]] = 0;
-        if (!depth) return PATTERNS_VALID;
-        point[stack[depth - 1]] = 2;
-    }
-}
-
 static PatternCheck check_pattern_cover(const PIstorage *pi, int inputs, const int *cover,
                                         int terms, int *point, int *stack, NsatBudget *b)
 {
@@ -501,7 +459,7 @@ static PatternCheck check_pattern_cover(const PIstorage *pi, int inputs, const i
     }
     for (int r = 0; r < pi->ON_minterms; ++r) {
         PatternCheck status = uncovered_point(pi->ON_set + (size_t)r * inputs, inputs,
-                                             cover, terms, point, stack, b);
+                                             cover, terms, NULL, point, stack, b);
         if (status != PATTERNS_VALID) return status;
     }
     return PATTERNS_VALID;
