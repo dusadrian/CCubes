@@ -23,6 +23,7 @@
 #include "progressive_column_pool.h"
 #include "progressive_greedy_price.h"
 #include "progressive_input.h"
+#include "progressive_patterns.h"
 #include "progressive_native_cover.h"
 #include "progressive_seed.h"
 #include "progressive_validation.h"
@@ -597,9 +598,10 @@ ProgressiveCoverStatus progressive_cover_run_with_options(
         ? monotonic_nanoseconds()
         : 0;
     ProgressiveNormalizedInput normalized;
-    ProgressiveInputStatus input_status = progressive_input_normalize(
+    ProgressiveInputStatus input_status = progressive_input_normalize_with_budget(
         pi,
         ninputs,
+        options->memory_budget_bytes,
         &normalized
     );
     uint64_t normalization_nanoseconds = normalization_started > 0
@@ -616,6 +618,12 @@ ProgressiveCoverStatus progressive_cover_run_with_options(
             input_status == PROGRESSIVE_INPUT_OUT_OF_MEMORY
                 ? PROGRESSIVE_COVER_OUT_OF_MEMORY
                 : PROGRESSIVE_COVER_INVALID_INPUT;
+        if (input_status == PROGRESSIVE_INPUT_SIZE_LIMIT) {
+            fprintf(stderr, "IPC input exceeds the memory budget or row-table size limit.\n");
+            status = PROGRESSIVE_COVER_RESOURCE_LIMIT;
+        } else if (normalized.conflicts) {
+            fprintf(stderr, "IPC input contains overlapping ON and OFF rows.\n");
+        }
         progressive_input_destroy(&normalized);
         return status;
     }
@@ -651,6 +659,12 @@ ProgressiveCoverStatus progressive_cover_run_with_options(
         result->incumbent_generation = 1;
         progressive_input_destroy(&normalized);
         return PROGRESSIVE_COVER_OK;
+    }
+
+    if (normalized.has_dashes) {
+        ProgressiveCoverStatus status = progressive_pattern_cover(&normalized.pi, options, result);
+        progressive_input_destroy(&normalized);
+        return status;
     }
 
     ProgressiveCoverResult core_result;
@@ -1170,6 +1184,8 @@ const char *progressive_cover_stop_reason_name(
             return "cardinality-bound";
         case PROGRESSIVE_STOP_RESOURCE_LIMIT:
             return "resource-limit";
+        case PROGRESSIVE_STOP_PATTERN_COVER:
+            return "symbolic-pattern-cover";
         case PROGRESSIVE_STOP_CONSTANT_ZERO:
             return "constant-zero";
         case PROGRESSIVE_STOP_CONSTANT_ONE:

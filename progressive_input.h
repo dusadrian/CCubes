@@ -14,7 +14,8 @@
 typedef enum {
     PROGRESSIVE_INPUT_OK = 0,
     PROGRESSIVE_INPUT_INVALID,
-    PROGRESSIVE_INPUT_OUT_OF_MEMORY
+    PROGRESSIVE_INPUT_OUT_OF_MEMORY,
+    PROGRESSIVE_INPUT_SIZE_LIMIT
 } ProgressiveInputStatus;
 
 typedef struct {
@@ -24,16 +25,24 @@ typedef struct {
     int on_duplicates;
     int off_duplicates;
     int conflicts;
+    bool has_dashes;
 } ProgressiveNormalizedInput;
 
 /*
- * Build an owned, duplicate-free binary point-row view for one output.
+ * Build an owned, duplicate-free ternary row view for one output.
  * First occurrence order is retained so canonical anchor ownership remains
- * deterministic. Empty ON or OFF sets are permitted for constant outputs.
+ * deterministic. Dashes retain their original positions.
  */
 ProgressiveInputStatus progressive_input_normalize(
     const PIstorage *source,
     int ninputs,
+    ProgressiveNormalizedInput *normalized
+);
+
+ProgressiveInputStatus progressive_input_normalize_with_budget(
+    const PIstorage *source,
+    int ninputs,
+    uint64_t memory_budget_bytes,
     ProgressiveNormalizedInput *normalized
 );
 

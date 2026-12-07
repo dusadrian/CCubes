@@ -124,9 +124,10 @@ static ProgressiveInputStatus insert_row(
     return PROGRESSIVE_INPUT_OK;
 }
 
-ProgressiveInputStatus progressive_input_normalize(
+ProgressiveInputStatus progressive_input_normalize_with_budget(
     const PIstorage *source,
     int ninputs,
+    uint64_t memory_budget_bytes,
     ProgressiveNormalizedInput *normalized
 ) {
     if (normalized) memset(normalized, 0, sizeof(*normalized));
@@ -145,91 +146,51 @@ ProgressiveInputStatus progressive_input_normalize(
     normalized->on_original = source->ON_minterms;
     normalized->off_original = source->OFF_minterms;
 
-    size_t on_cells =
-        (size_t)source->ON_minterms * (size_t)ninputs;
-    size_t off_cells =
-        (size_t)source->OFF_minterms * (size_t)ninputs;
-    if (
-        (source->ON_minterms > 0 &&
-         on_cells / (size_t)ninputs != (size_t)source->ON_minterms) ||
-        (source->OFF_minterms > 0 &&
-         off_cells / (size_t)ninputs != (size_t)source->OFF_minterms)
-    ) {
-        return PROGRESSIVE_INPUT_OUT_OF_MEMORY;
+    size_t on_count = (size_t)source->ON_minterms;
+    size_t off_count = (size_t)source->OFF_minterms;
+    if (on_count > (size_t)INT_MAX / ninputs || off_count > (size_t)INT_MAX / ninputs) {
+        return PROGRESSIVE_INPUT_SIZE_LIMIT;
+    }
+    const int *sets[] = {source->ON_set, source->OFF_set};
+    size_t counts[] = {on_count, off_count};
+    for (int side = 0; side < 2; ++side) {
+        for (size_t i = 0; i < counts[side] * ninputs; ++i) {
+            int value = sets[side][i];
+            if (value < 0 || value > 2) return PROGRESSIVE_INPUT_INVALID;
+            if (!value) normalized->has_dashes = true;
+        }
     }
 
-    for (size_t cell = 0; cell < on_cells; ++cell) {
-        if (source->ON_set[cell] < 1 || source->ON_set[cell] > 2) {
-            return PROGRESSIVE_INPUT_INVALID;
-        }
+    size_t table_size;
+    if (!next_table_size(on_count + off_count, &table_size) ||
+        table_size > SIZE_MAX / sizeof(RowSlot)) {
+        return PROGRESSIVE_INPUT_OUT_OF_MEMORY;
     }
-    for (size_t cell = 0; cell < off_cells; ++cell) {
-        if (source->OFF_set[cell] < 1 || source->OFF_set[cell] > 2) {
-            return PROGRESSIVE_INPUT_INVALID;
-        }
+    uint64_t row_bytes = (uint64_t)ninputs * sizeof(int);
+    if (on_count * row_bytes > SIZE_MAX || off_count * row_bytes > SIZE_MAX) {
+        return PROGRESSIVE_INPUT_OUT_OF_MEMORY;
+    }
+    if (normalized->has_dashes && memory_budget_bytes > 0) {
+        uint64_t bytes = (on_count + off_count) * row_bytes
+                       + (uint64_t)table_size * sizeof(RowSlot);
+        if (bytes > memory_budget_bytes) return PROGRESSIVE_INPUT_SIZE_LIMIT;
     }
 
     normalized->pi.inputs = ninputs;
     normalized->pi.outputs = 1;
     normalized->pi.cov_bits = 64;
-
-    if (on_cells > 0) {
-        normalized->pi.ON_set =
-            (int *)malloc(on_cells * sizeof(int));
-    }
-    if (off_cells > 0) {
-        normalized->pi.OFF_set =
-            (int *)malloc(off_cells * sizeof(int));
-    }
-    if (
-        (on_cells > 0 && !normalized->pi.ON_set) ||
-        (off_cells > 0 && !normalized->pi.OFF_set)
-    ) {
-        progressive_input_destroy(normalized);
-        return PROGRESSIVE_INPUT_OUT_OF_MEMORY;
-    }
-
-    size_t total_rows =
-        (size_t)source->ON_minterms + (size_t)source->OFF_minterms;
-    size_t table_size;
-    if (!next_table_size(total_rows, &table_size)) {
-        progressive_input_destroy(normalized);
-        return PROGRESSIVE_INPUT_OUT_OF_MEMORY;
-    }
-    RowSlot *slots = (RowSlot *)calloc(table_size, sizeof(RowSlot));
-    if (!slots) {
-        progressive_input_destroy(normalized);
-        return PROGRESSIVE_INPUT_OUT_OF_MEMORY;
-    }
-
+    if (on_count) normalized->pi.ON_set = malloc(on_count * row_bytes);
+    if (off_count) normalized->pi.OFF_set = malloc(off_count * row_bytes);
+    RowSlot *slots = calloc(table_size, sizeof(*slots));
     ProgressiveInputStatus status = PROGRESSIVE_INPUT_OK;
-    for (
-        int row = 0;
-        row < source->ON_minterms && status == PROGRESSIVE_INPUT_OK;
-        ++row
-    ) {
-        status = insert_row(
-            normalized,
-            slots,
-            table_size,
-            &source->ON_set[(size_t)row * (size_t)ninputs],
-            ninputs,
-            ROW_KIND_ON
-        );
+    if ((on_count && !normalized->pi.ON_set) || (off_count && !normalized->pi.OFF_set) || !slots) {
+        status = PROGRESSIVE_INPUT_OUT_OF_MEMORY;
     }
-    for (
-        int row = 0;
-        row < source->OFF_minterms && status == PROGRESSIVE_INPUT_OK;
-        ++row
-    ) {
-        status = insert_row(
-            normalized,
-            slots,
-            table_size,
-            &source->OFF_set[(size_t)row * (size_t)ninputs],
-            ninputs,
-            ROW_KIND_OFF
-        );
+    for (int side = 0; side < 2; ++side) {
+        for (size_t r = 0; r < counts[side] && status == PROGRESSIVE_INPUT_OK; ++r) {
+            status = insert_row(normalized, slots, table_size, sets[side] + r * ninputs,
+                ninputs, side == 0 ? ROW_KIND_ON : ROW_KIND_OFF);
+        }
     }
     free(slots);
 
@@ -245,7 +206,7 @@ ProgressiveInputStatus progressive_input_normalize(
     }
 
     normalized->pi.pichart_words =
-        (normalized->pi.ON_minterms + 63) / 64;
+        normalized->pi.ON_minterms / 64 + (normalized->pi.ON_minterms % 64 != 0);
     return PROGRESSIVE_INPUT_OK;
 }
 
@@ -254,4 +215,10 @@ void progressive_input_destroy(ProgressiveNormalizedInput *normalized) {
     free(normalized->pi.ON_set);
     free(normalized->pi.OFF_set);
     memset(normalized, 0, sizeof(*normalized));
+}
+
+ProgressiveInputStatus progressive_input_normalize(
+    const PIstorage *source, int ninputs, ProgressiveNormalizedInput *normalized
+) {
+    return progressive_input_normalize_with_budget(source, ninputs, 0, normalized);
 }

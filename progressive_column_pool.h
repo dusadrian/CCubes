@@ -32,6 +32,15 @@ typedef struct {
     int *incumbent_solution;
 } ProgressiveColumnPool;
 
+typedef struct {
+    int ninputs;
+    int on_rows;
+    int off_rows;
+    uint64_t fingerprint;
+} ProgressivePoolDomain;
+
+ProgressivePoolDomain progressive_pattern_pool_domain(const PIstorage *pi);
+
 uint64_t progressive_column_pool_fingerprint(
     const WeightedMMCSPreparedRows *prepared
 );
@@ -39,6 +48,17 @@ uint64_t progressive_column_pool_fingerprint(
 ProgressiveColumnPoolStatus progressive_column_pool_save(
     const char *path,
     const WeightedMMCSPreparedRows *prepared,
+    int words,
+    int count,
+    const int *patterns,
+    const uint64_t *coverage,
+    int incumbent_cardinality,
+    const int *incumbent_solution
+);
+
+ProgressiveColumnPoolStatus progressive_column_pool_save_domain(
+    const char *path,
+    const ProgressivePoolDomain *domain,
     int words,
     int count,
     const int *patterns,
@@ -69,6 +89,13 @@ ProgressiveColumnPoolStatus progressive_column_pool_save_complete_chart(
 ProgressiveColumnPoolStatus progressive_column_pool_load(
     const char *path,
     const WeightedMMCSPreparedRows *prepared,
+    int expected_words,
+    ProgressiveColumnPool *pool
+);
+
+ProgressiveColumnPoolStatus progressive_column_pool_load_domain(
+    const char *path,
+    const ProgressivePoolDomain *domain,
     int expected_words,
     ProgressiveColumnPool *pool
 );

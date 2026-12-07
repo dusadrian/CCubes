@@ -1393,6 +1393,13 @@ void read_pla_file(
                 (int)strlen(input_part) == inputs &&
                 (int)strlen(output_part) == outputs
             ) {
+                if (strspn(input_part, "01-") != (size_t)inputs) {
+                    fprintf(stderr, "Invalid PLA input pattern '%s' (expected 0, 1 or -).\n", input_part);
+                    free(ON_minterms);
+                    free(OFF_minterms);
+                    fclose(file);
+                    return;
+                }
                 for (int i = 0; i < outputs; i++) {
                     if (output_part[i] == '1') {
                         ON_minterms[i]++;

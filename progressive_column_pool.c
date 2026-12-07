@@ -101,6 +101,20 @@ uint64_t progressive_column_pool_fingerprint(
     return hash;
 }
 
+static ProgressivePoolDomain point_pool_domain(const WeightedMMCSPreparedRows *prepared) {
+    return (ProgressivePoolDomain){prepared->ninputs, prepared->on_rows, prepared->off_rows,
+        progressive_column_pool_fingerprint(prepared)};
+}
+
+ProgressivePoolDomain progressive_pattern_pool_domain(const PIstorage *pi) {
+    const int geometry[] = {pi->inputs, pi->ON_minterms, pi->OFF_minterms};
+    uint64_t hash = hash_bytes(UINT64_C(1469598103934665603), "ternary", 7);
+    hash = hash_bytes(hash, geometry, sizeof(geometry));
+    hash = hash_bytes(hash, pi->ON_set, (size_t)pi->ON_minterms * pi->inputs * sizeof(int));
+    hash = hash_bytes(hash, pi->OFF_set, (size_t)pi->OFF_minterms * pi->inputs * sizeof(int));
+    return (ProgressivePoolDomain){pi->inputs, pi->ON_minterms, pi->OFF_minterms, hash};
+}
+
 static bool write_exact(
     FILE *file,
     const void *data,
@@ -127,10 +141,26 @@ ProgressiveColumnPoolStatus progressive_column_pool_save(
     int incumbent_cardinality,
     const int *incumbent_solution
 ) {
+    if (!prepared) return PROGRESSIVE_COLUMN_POOL_INVALID;
+    ProgressivePoolDomain domain = point_pool_domain(prepared);
+    return progressive_column_pool_save_domain(path, &domain,
+        words, count, patterns, coverage, incumbent_cardinality, incumbent_solution);
+}
+
+ProgressiveColumnPoolStatus progressive_column_pool_save_domain(
+    const char *path,
+    const ProgressivePoolDomain *domain,
+    int words,
+    int count,
+    const int *patterns,
+    const uint64_t *coverage,
+    int incumbent_cardinality,
+    const int *incumbent_solution
+) {
     if (
         !path ||
         !*path ||
-        !prepared ||
+        !domain ||
         words <= 0 ||
         count <= 0 ||
         !patterns ||
@@ -141,7 +171,7 @@ ProgressiveColumnPoolStatus progressive_column_pool_save(
         return PROGRESSIVE_COLUMN_POOL_INVALID;
     }
     uint64_t fingerprint =
-        progressive_column_pool_fingerprint(prepared);
+        domain->fingerprint;
     if (fingerprint == 0) return PROGRESSIVE_COLUMN_POOL_INVALID;
 
     size_t pattern_values = 0;
@@ -150,7 +180,7 @@ ProgressiveColumnPoolStatus progressive_column_pool_save(
     if (
         !checked_product(
             (size_t)count,
-            (size_t)prepared->ninputs,
+            (size_t)domain->ninputs,
             &pattern_values
         ) ||
         !checked_product(
@@ -160,7 +190,7 @@ ProgressiveColumnPoolStatus progressive_column_pool_save(
         ) ||
         !checked_product(
             (size_t)incumbent_cardinality,
-            (size_t)prepared->ninputs,
+            (size_t)domain->ninputs,
             &incumbent_values
         )
     ) {
@@ -217,9 +247,9 @@ ProgressiveColumnPoolStatus progressive_column_pool_save(
 
     uint32_t version = PROGRESSIVE_COLUMN_POOL_VERSION;
     uint32_t endian = PROGRESSIVE_COLUMN_POOL_ENDIAN;
-    uint32_t ninputs = (uint32_t)prepared->ninputs;
-    uint32_t on_rows = (uint32_t)prepared->on_rows;
-    uint32_t off_rows = (uint32_t)prepared->off_rows;
+    uint32_t ninputs = (uint32_t)domain->ninputs;
+    uint32_t on_rows = (uint32_t)domain->on_rows;
+    uint32_t off_rows = (uint32_t)domain->off_rows;
     uint32_t stored_words = (uint32_t)words;
     uint64_t stored_count = (uint64_t)count;
     uint64_t stored_incumbent = (uint64_t)incumbent_cardinality;
@@ -388,10 +418,22 @@ ProgressiveColumnPoolStatus progressive_column_pool_load(
     int expected_words,
     ProgressiveColumnPool *pool
 ) {
+    if (!prepared) return PROGRESSIVE_COLUMN_POOL_INVALID;
+    ProgressivePoolDomain domain = point_pool_domain(prepared);
+    return progressive_column_pool_load_domain(path, &domain,
+        expected_words, pool);
+}
+
+ProgressiveColumnPoolStatus progressive_column_pool_load_domain(
+    const char *path,
+    const ProgressivePoolDomain *domain,
+    int expected_words,
+    ProgressiveColumnPool *pool
+) {
     if (
         !path ||
         !*path ||
-        !prepared ||
+        !domain ||
         expected_words <= 0 ||
         !pool
     ) {
@@ -433,14 +475,14 @@ ProgressiveColumnPoolStatus progressive_column_pool_load(
     }
 
     uint64_t expected_fingerprint =
-        progressive_column_pool_fingerprint(prepared);
+        domain->fingerprint;
     if (
         memcmp(magic, progressive_column_pool_magic, 8) != 0 ||
         version != PROGRESSIVE_COLUMN_POOL_VERSION ||
         endian != PROGRESSIVE_COLUMN_POOL_ENDIAN ||
-        ninputs != (uint32_t)prepared->ninputs ||
-        on_rows != (uint32_t)prepared->on_rows ||
-        off_rows != (uint32_t)prepared->off_rows ||
+        ninputs != (uint32_t)domain->ninputs ||
+        on_rows != (uint32_t)domain->on_rows ||
+        off_rows != (uint32_t)domain->off_rows ||
         words != (uint32_t)expected_words ||
         count == 0 ||
         count > (uint64_t)INT32_MAX ||
@@ -566,7 +608,7 @@ ProgressiveColumnPoolStatus progressive_column_pool_load(
     }
     free(encoded_incumbent);
 
-    int tail_bits = prepared->on_rows % 64;
+    int tail_bits = domain->on_rows % 64;
     uint64_t tail_mask = tail_bits == 0
         ? UINT64_MAX
         : (UINT64_C(1) << tail_bits) - UINT64_C(1);
