@@ -67,6 +67,13 @@ ProgressiveGlobalBoundStatus progressive_global_bound_compute(
     ProgressiveGlobalBoundResult *result
 );
 
+/* Per-output proof workers must not enter the shared discovery MPI protocol. */
+ProgressiveGlobalBoundStatus progressive_global_bound_compute_local(
+    const PIstorage *pi, int ninputs, const double *row_weights, int requested_threads,
+    uint64_t worker_memory_budget_bytes, double time_limit_seconds,
+    ProgressiveGlobalBoundResult *result
+);
+
 /* Collect witnesses whose complete ON coverage is absent from existing.
  * Existing columns use 64-bit words in the original ON-row order.
  * This affects candidate admission only; all legal cubes still contribute

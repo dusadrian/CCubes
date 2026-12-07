@@ -105,9 +105,9 @@ static IpcBound ipc_lower_bound(const PIstorage *pi, int inputs, int threads,
         if (pricing_seconds > 0.25) pricing_seconds = 0.25;
         if (pricing_seconds > 0.0) {
             ProgressiveGlobalBoundResult bound;
-            ProgressiveGlobalBoundStatus status = progressive_global_bound_compute(
+            ProgressiveGlobalBoundStatus status = progressive_global_bound_compute_local(
                 pi, inputs, row_weights, threads, UINT64_C(64) * 1024 * 1024,
-                pricing_seconds, NULL, 0, NULL, NULL, &bound
+                pricing_seconds, &bound
             );
             result.status = progressive_global_bound_status_name(status);
             if (status == PROGRESSIVE_GLOBAL_BOUND_OK) {

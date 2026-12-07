@@ -62,7 +62,8 @@ static double global_bound_rounding_margin(double weight_sum, int rows) {
     );
 }
 
-ProgressiveGlobalBoundStatus progressive_global_bound_compute_filtered(
+static ProgressiveGlobalBoundStatus compute_bound(
+    bool local_only,
     const PIstorage *pi,
     const uint64_t *existing, int existing_count, int existing_words,
     int ninputs,
@@ -282,14 +283,17 @@ ProgressiveGlobalBoundStatus progressive_global_bound_compute_filtered(
         .anchor_limit = 0,
 #ifdef CCUBES_DISCOVERY_MPI
         /* Sorted zero-weight rows contribute coverage keys but cannot own a positive witness. */
-        .shard_end = positive_rows,
+        .shard_end = local_only ? 0 : positive_rows,
 #endif
         .deadline_nanoseconds = deadline
     };
+#ifndef CCUBES_DISCOVERY_MPI
+    (void)local_only;
+#endif
     WeightedMMCSPriceResult price;
     WeightedMMCSPriceStatus price_status =
 #ifdef CCUBES_DISCOVERY_MPI
-        ccubes_mpi_exact_price(
+        (local_only ? bounded_mmcs_price_output_batch_prepared : ccubes_mpi_exact_price)(
 #else
         bounded_mmcs_price_output_batch_prepared(
 #endif
@@ -445,6 +449,36 @@ const char *progressive_global_bound_status_name(
         case PROGRESSIVE_GLOBAL_BOUND_PRICING_ERROR: return "pricing-error";
     }
     return "unknown";
+}
+
+ProgressiveGlobalBoundStatus progressive_global_bound_compute_filtered(
+    const PIstorage *pi,
+    const uint64_t *existing, int existing_count, int existing_words,
+    int ninputs,
+    const double *row_weights,
+    int requested_threads,
+    uint64_t worker_memory_budget_bytes,
+    double time_limit_seconds,
+    int *best_pattern,
+    int witness_capacity,
+    int *witness_count,
+    int *witness_patterns,
+    ProgressiveGlobalBoundResult *result
+) {
+    return compute_bound(false, pi, existing, existing_count, existing_words,
+        ninputs, row_weights, requested_threads, worker_memory_budget_bytes,
+        time_limit_seconds, best_pattern, witness_capacity, witness_count,
+        witness_patterns, result);
+}
+
+ProgressiveGlobalBoundStatus progressive_global_bound_compute_local(
+    const PIstorage *pi, int ninputs, const double *row_weights, int requested_threads,
+    uint64_t worker_memory_budget_bytes, double time_limit_seconds,
+    ProgressiveGlobalBoundResult *result
+) {
+    return compute_bound(true, pi, NULL, 0, 0, ninputs, row_weights,
+        requested_threads, worker_memory_budget_bytes, time_limit_seconds,
+        NULL, 0, NULL, NULL, result);
 }
 
 ProgressiveGlobalBoundStatus progressive_global_bound_compute(
