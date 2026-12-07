@@ -72,7 +72,7 @@ static PortfolioWinner run_portfolio_ranks(RwlsPortfolioJob job, const uint64_t 
     if (groups < RWLS_PORTFOLIO_MIN_GROUPS || groups > INT_MAX / 5)
         return winner;
     job.groups = (int)groups;
-    job.repair = ccubes_rwls_repair_enabled(job.hosts, job.groups);
+    job.repair = job.repair && ccubes_rwls_repair_enabled(job.hosts, job.groups);
 #ifdef CCUBES_DISCOVERY_MPI
     if (job.repair) {
         int host = ccubes_mpi_portfolio_host_leader();
@@ -271,6 +271,7 @@ static ProgressiveCoverStatus terminal_portfolio(ProgressiveNativeMaster *master
                           .start_size = k,
                           .start_literals = native_solution_literal_count(p->ninputs, k, result->solution),
                           .max_support = master->max_support,
+                          .repair = options->native_repair_pricing,
                           .memory =
                               options->memory_budget_bytes / 100 * options->batch_memory_percent,
                           .seed = progressive_column_pool_fingerprint(p)};

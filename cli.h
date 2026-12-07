@@ -14,6 +14,12 @@
 
 #include "systematic_certify.h"
 
+typedef enum {
+    IPC_REPAIR_DEFAULT = 0,
+    IPC_REPAIR_ENABLED,
+    IPC_REPAIR_DISABLED
+} IpcRepairMode;
+
 /* Paths borrow argv storage. Parsing never modifies argv or opens files. */
 typedef struct {
     int bits_per_word;
@@ -50,7 +56,7 @@ typedef struct {
     bool legacy_options;
     bool progressive_cover;
     bool ipc_fast;
-    bool ipc_repair;
+    IpcRepairMode ipc_repair;
     const char *route;
 } CliOptions;
 

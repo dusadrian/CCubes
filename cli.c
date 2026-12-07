@@ -20,7 +20,7 @@
 typedef enum {
     BITS, THREADS, WEIGHTS, SOLVER, EFFORT, DETERMINISTIC, CERTIFY,
     POOL, LOCK_STATS, DEBUG, DEBUG_FILE, LOG_FILE, HELP,
-    PROGRESSIVE_COVER, IPC_FAST, IPC_REPAIR, ROUTE,
+    PROGRESSIVE_COVER, IPC_FAST, IPC_REPAIR, IPC_NO_REPAIR, ROUTE,
     CHECKPOINT_AFTER, CHECKPOINT_EVERY, CHECKPOINT, RESUME, INSPECT, INSPECT_LEVEL,
     CERTIFY_SYSTEMATIC, CERTIFICATION_TIME_LIMIT, SYSTEMATIC_SAT_OVERLAP,
     SYSTEMATIC_WEIGHTED_SECONDS, SYSTEMATIC_NATIVE_SAT_SECONDS, SYSTEMATIC_VERIFIER_SECONDS,
@@ -53,7 +53,8 @@ static const Option option_table[] = {
     {"help", "h", false, HELP, "show this help message"},
     {"progressive-cover", NULL, false, PROGRESSIVE_COVER, "select IPC (same as --route ipc)"},
     {"ipc-fast", NULL, false, IPC_FAST, "select fast IPC with progress-based recovery and automatic literal polishing (exact pricing defaults off)"},
-    {"ipc-repair", NULL, false, IPC_REPAIR, "enable native IPC repair and repair-weighted pricing before recovery"},
+    {"ipc-repair", NULL, false, IPC_REPAIR, "enable native IPC repair and repair-weighted pricing, including with --ipc-fast"},
+    {"ipc-no-repair", NULL, false, IPC_NO_REPAIR, "disable native IPC repair and repair-weighted pricing"},
     {"route", NULL, true, ROUTE, "ordinary (default, legacy: e0), auto, or ipc"},
     {"checkpoint-after", NULL, true, CHECKPOINT_AFTER, "elapsed seconds before requesting an ordinary projection checkpoint and exit at a safe frontier. 0 disables"},
     {"checkpoint-every", NULL, true, CHECKPOINT_EVERY, "request an ordinary projection checkpoint every N seconds and continue at each safe frontier. 0 disables"},
@@ -228,7 +229,8 @@ static bool apply_option(OptionId id, char *value, CliOptions *o) {
             o->progressive_cover = true;
             o->ipc_fast = true;
             return true;
-        case IPC_REPAIR: o->ipc_repair = true; return true;
+        case IPC_REPAIR: o->ipc_repair = IPC_REPAIR_ENABLED; return true;
+        case IPC_NO_REPAIR: o->ipc_repair = IPC_REPAIR_DISABLED; return true;
         case ROUTE:
             if (strcmp(value, "auto") && strcmp(value, "ordinary") && strcmp(value, "e0") && strcmp(value, "ipc")) return false;
             o->route = !strcmp(value, "ordinary") ? "e0" : value;

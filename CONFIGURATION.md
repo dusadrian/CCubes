@@ -45,7 +45,7 @@ For the ordinary hybrid solver, effort 2 starts each smaller-cover search serial
 
 ## Native IPC repair
 
-With `--ipc-repair`, small residual components can also be solved by split-and-join. Native repair keeps the verified candidate with the fewest cubes, breaking ties by its total input literals. A cube-count proof applies to the retained columns and frozen exterior of that repair. Proving the least possible literal count at that cube count is a separate optimization.
+With native repair enabled, small residual components can also be solved by split-and-join. Standard native IPC enables repair by default. Use `--ipc-no-repair` to disable repair and its pricing weights. Fast IPC enables repair only when requested with `--ipc-repair`. Native repair keeps the verified candidate with the fewest cubes, breaking ties by its total input literals. A cube-count proof applies to the retained columns and frozen exterior of that repair. Proving the least possible literal count at that cube count is a separate optimization.
 
 At terminal recovery, an MPI allocation with at least 32 effective four-worker groups
 and contributing groups on at least two hosts also tries repair automatically.
