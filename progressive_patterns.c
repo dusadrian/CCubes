@@ -295,6 +295,191 @@ static int finish_cover(const PIstorage *rows, const ProgressiveNativeMaster *ma
     return remaining;
 }
 
+static bool contains_pattern(const int *cube, const int *pattern, int width) {
+    for (int i = 0; i < width; ++i)
+        if (cube[i] && cube[i] != pattern[i]) return false;
+    return true;
+}
+
+static bool search_expired(void *context) {
+    return now_seconds() >= *(const double *)context;
+}
+
+static int consensus_round(int *pool, int initial, int capacity, int width,
+                           const PatternSet *off, int *consensus, int *prime, int *order,
+                           uint64_t *suffix, uint64_t *off_bits, NsatBudget *budget) {
+    int count = initial;
+    for (int a = 0; a < initial; ++a) {
+        const int *left = pool + (size_t)a * width;
+        for (int b = 0; b < a; ++b) {
+            if (count == capacity || !nsat_work(budget, width)) return count;
+            const int *right = pool + (size_t)b * width;
+            int clashes = 0;
+            for (int i = 0; i < width; ++i) {
+                if (left[i] && right[i] && left[i] != right[i]) {
+                    if (++clashes > 1) break;
+                    consensus[i] = 0;
+                } else {
+                    consensus[i] = left[i] ? left[i] : right[i];
+                }
+            }
+            if (clashes != 1) continue;
+            int k = 0;
+            while (k < count && !contains_pattern(pool + (size_t)k * width, consensus, width)) ++k;
+            if (!nsat_work(budget, (uint64_t)(k + 1) * width)) return count;
+            if (k < count) continue;
+            if (!prime_from_pattern(off, consensus, width, NULL, prime, order, suffix, off_bits))
+                continue;
+            for (k = 0; k < count; ++k)
+                if (!memcmp(pool + (size_t)k * width, prime, (size_t)width * sizeof(int))) break;
+            if (!nsat_work(budget, (uint64_t)(k + 1) * width)) return count;
+            if (k == count) {
+                memcpy(pool + (size_t)count * width, prime, (size_t)width * sizeof(int));
+                ++count;
+            }
+        }
+    }
+    return count;
+}
+
+/* Make the proposal irredundant on actual ON witnesses before checking it on
+ * the full regions. Its private witnesses remain valid on the original PLA. */
+static int trim_witness_cover(const PIChartView *chart, int *choice, int count, int *owners) {
+    memset(owners, 0, (size_t)chart->rows * sizeof(int));
+    for (int c = 0; c < count; ++c)
+        for (int r = 0; r < chart->rows; ++r)
+            owners[r] += chart_covers(chart, choice[c], r);
+    int kept = 0;
+    for (int c = 0; c < count; ++c) {
+        int r = 0;
+        while (r < chart->rows && (owners[r] != 1 || !chart_covers(chart, choice[c], r))) ++r;
+        if (r < chart->rows) {
+            choice[kept++] = choice[c];
+        } else {
+            for (r = 0; r < chart->rows; ++r) owners[r] -= chart_covers(chart, choice[c], r);
+        }
+    }
+    return kept;
+}
+
+static uint64_t selected_literals(const int *pool, int width, const int *choice, int count) {
+    uint64_t total = 0;
+    for (int t = 0; t < count; ++t)
+        for (int i = 0; i < width; ++i)
+            total += pool[(size_t)choice[t] * width + i] != 0;
+    return total;
+}
+
+static int *reselect_cover(const PIstorage *rows, const ProgressiveNativeMaster *master,
+                           const ProgressiveCoverOptions *options, const PatternSet *off,
+                           const int *selected, int chart_count, ProgressiveCoverResult *result,
+                           uint64_t available, double deadline, int *region, int *point,
+                           int *stack, uint64_t *suffix, uint64_t *off_bits) {
+    int width = rows->inputs, base = master->count, incumbent = result->cardinality;
+    if (incumbent <= 1 || base > INT_MAX / 3 || (deadline && now_seconds() >= deadline))
+        return NULL;
+
+    /* Keep consensus geometry separate from the whole-pattern master: even
+     * zero whole-row coverage can yield a useful column here. Bound new
+     * columns to twice the starting pool and share witness space across rounds. */
+    const int capacity = 3 * base;
+    uint64_t max_rows = 4ULL * ((uint64_t)base + rows->ON_minterms);
+    if (max_rows > INT_MAX) return NULL;
+    uint64_t geometry_bytes = (uint64_t)capacity * width * sizeof(int);
+    uint64_t scratch = geometry_bytes + ((uint64_t)incumbent * width + 2ULL * capacity) * sizeof(int);
+    if (scratch >= available) return NULL;
+    uint64_t bytes_per_block = (uint64_t)capacity * sizeof(uint64_t) + 64 * sizeof(int);
+    uint64_t blocks = (available - scratch) / bytes_per_block;
+    if (!blocks) return NULL;
+    int stride = 1 + ((int)max_rows - 1) / 64;
+    if (blocks < (uint64_t)stride) {
+        stride = (int)blocks;
+        max_rows = 64 * blocks;
+    }
+    scratch += (uint64_t)capacity * stride * sizeof(uint64_t) + max_rows * sizeof(int);
+    if (scratch > SIZE_MAX) return NULL;
+
+    int *improvement = NULL;
+    int *pool = malloc((size_t)geometry_bytes);
+    uint64_t *bits = calloc((size_t)capacity * stride, sizeof(uint64_t));
+    int *trial = malloc((size_t)incumbent * width * sizeof(int));
+    int *warm = malloc((size_t)capacity * sizeof(int));
+    int *choice = malloc((size_t)capacity * sizeof(int));
+    int *owners = malloc((size_t)max_rows * sizeof(int));
+    if (!pool || !bits || !trial || !warm || !choice || !owners) goto cleanup;
+    memcpy(pool, master->patterns, (size_t)base * width * sizeof(int));
+    int k = 0;
+    for (int c = 0; c < chart_count; ++c)
+        if (selected[c] >= 0) warm[k++] = selected[c];
+
+    NsatLimits limits = {.work = UINT64_C(250000000),
+                         .poll = deadline ? search_expired : NULL, .context = &deadline};
+    NsatBudget generation = {.limits = limits}, budget = {.limits = limits};
+    int columns = consensus_round(pool, base, capacity, width, off, region, point, stack,
+                                  suffix, off_bits, &generation);
+    PIChartView chart = {.bits = bits, .words = stride, .cov_bits = 64, .cols = columns};
+    int proposed = 0, rounds = 0;
+    uint64_t incidences = 0;
+    uint64_t deadline_ns = deadline >= (double)UINT64_MAX / 1e9 ? UINT64_MAX :
+                           (uint64_t)(deadline * 1e9);
+    while (nsat_poll(&budget)) {
+        int previous = chart.rows;
+        for (int r = 0; r < rows->ON_minterms; ++r) {
+            const int *on = rows->ON_set + (size_t)r * width;
+            PatternCheck check = uncovered_point(on, width, trial, proposed, NULL, point, stack, &budget);
+            if (check == CHECK_STOPPED) goto report;
+            if (check == PATTERNS_VALID) continue;
+            if (chart.rows == (int)max_rows || !nsat_work(&budget, (uint64_t)columns * width))
+                goto report;
+            /* Only an assignment missed by the current proposal adds a constraint.
+             * It rules out the entire proposal on every subsequent solve. */
+            int w = chart.rows / 64;
+            uint64_t bit = UINT64_C(1) << (chart.rows++ % 64);
+            for (int c = 0; c < columns; ++c) {
+                if (contains_pattern(pool + (size_t)c * width, point, width)) {
+                    bits[(size_t)c * stride + w] |= bit;
+                    ++incidences;
+                }
+            }
+        }
+        if (chart.rows == previous) {
+            if (proposed < incumbent || selected_literals(pool, width, choice, proposed) <
+                                        selected_literals(pool, width, warm, incumbent)) {
+                improvement = trial;
+                trial = NULL;
+                result->cardinality = proposed;
+            }
+            break;
+        }
+        /* The native solver builds both incidence lists as well as row and
+         * column work arrays. Reserve room before handing it the chart. */
+        uint64_t master_bytes = 2 * sizeof(int) * incidences + 128ULL * (chart.rows + (uint64_t)columns);
+        if (master_bytes > available - scratch || !nsat_poll(&budget)) break;
+        ++rounds;
+        solve_scp_lagrangian_until(&chart, NULL, choice, &proposed, options->native_effort_level,
+                                   warm, incumbent, false, deadline_ns);
+        if (proposed <= 0 || proposed > incumbent || !cover_is_feasible(&chart, choice, proposed))
+            break;
+        if (!nsat_work(&budget, 3ULL * chart.rows * proposed)) break;
+        proposed = trim_witness_cover(&chart, choice, proposed, owners);
+        for (int i = 0; i < width; ++i)
+            for (int t = 0; t < proposed; ++t)
+                trial[(size_t)i * proposed + t] = pool[(size_t)choice[t] * width + i];
+    }
+report:
+    fprintf(stderr, "CCUBES_IPC_RESELECT columns=%d consensus_added=%d witnesses=%d rounds=%d "
+                    "before=%d after=%d\n", columns, columns - base, chart.rows, rounds,
+                    incumbent, result->cardinality);
+cleanup:
+    free(pool);
+    free(bits);
+    free(trial);
+    free(warm);
+    free(choice);
+    free(owners);
+    return improvement;
+}
+
 ProgressiveCoverStatus progressive_pattern_cover(const PIstorage *rows,
                                                  const ProgressiveCoverOptions *options,
                                                  ProgressiveCoverResult *result) {
@@ -333,7 +518,7 @@ ProgressiveCoverStatus progressive_pattern_cover(const PIstorage *rows,
     double *prices = calloc((size_t)on.rows, sizeof(double));
     PricedLiteral *rank = malloc((size_t)2 * width * sizeof(*rank));
     int *hull = malloc((size_t)width * sizeof(int));
-    int *selected = NULL;
+    int *selected = NULL, *reselected = NULL;
     int warm_count = 0, count = 0;
     if (!cube || !order || !warm || !suffix || !off_bits || !bits || !covered || !prices || !rank ||
         !hull || !prepare_set(&on, rows->ON_set, width, false) ||
@@ -472,6 +657,13 @@ ProgressiveCoverStatus progressive_pattern_cover(const PIstorage *rows,
         fprintf(stderr, "CCUBES_PROGRESSIVE_GLOBAL_BOUND status=unsupported scope=global "
                         "model=ternary-patterns\n");
     }
+    uint64_t resident = fixed_bytes + (uint64_t)master.capacity *
+        ((uint64_t)width * sizeof(int) + (uint64_t)on.words * sizeof(uint64_t) + 64) +
+        (uint64_t)count * width * sizeof(int);
+    uint64_t available = !budget ? UINT64_MAX : resident < budget ? budget - resident : 0;
+    double deadline = options->time_limit_seconds > 0 ? start + options->time_limit_seconds : 0;
+    reselected = reselect_cover(rows, &master, options, &off, selected, count, result, available,
+                                deadline, hull, cube, order, suffix, off_bits);
     result->elapsed_seconds = now_seconds() - start;
     /* Pool warm starts must remain feasible in the whole-pattern chart. */
     for (int k = 0; k <= options->column_pool_snapshot_count; ++k) {
@@ -492,7 +684,12 @@ ProgressiveCoverStatus progressive_pattern_cover(const PIstorage *rows,
             result->column_pool_saved_columns = master.count;
         }
     }
-    if (finished < count) {
+    if (reselected) {
+        free(result->solution);
+        result->solution = reselected;
+        reselected = NULL;
+        finished = result->cardinality;
+    } else if (finished < count) {
         for (int i = 0; i < width; ++i) {
             int dest = 0;
             for (int c = 0; c < count; ++c) {
@@ -528,6 +725,7 @@ done:
     free(rank);
     free(hull);
     free(selected);
+    free(reselected);
     free(on.matches);
     free(off.matches);
     progressive_native_master_destroy(&master);
