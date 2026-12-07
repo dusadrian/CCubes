@@ -1601,8 +1601,8 @@ bool prepare_shared_projection_rows(
         if (rows > SIZE_MAX - memberships) return false;
         memberships += rows;
     }
+    if (memberships == 0u) return true; /* All outputs are constant zero. */
     if (
-        memberships == 0u ||
         memberships > (size_t)INT_MAX ||
         memberships > SIZE_MAX / (size_t)ninputs
     ) {

@@ -400,10 +400,229 @@ bool systematic_validate_cover(const PIstorage *pi, int inputs)
 }
 #endif
 
+static bool has_patterns(const PIstorage *pi, int inputs)
+{
+    const int *sets[] = {pi->ON_set, pi->OFF_set};
+    size_t rows[] = {(size_t)pi->ON_minterms, (size_t)pi->OFF_minterms};
+    for (int side = 0; side < 2; ++side)
+        for (size_t i = 0; i < rows[side] * inputs; ++i)
+            if (!sets[side][i]) return true;
+    return false;
+}
+
+bool systematic_patterns_disjoint(const PIstorage *pi, int inputs, int outputs)
+{
+    for (int o = 0; o < outputs; ++o) {
+        if (!has_patterns(pi + o, inputs)) {
+            if (!certified_model_supported(pi + o, inputs, 1)) return false;
+            continue;
+        }
+        for (int on = 0; on < pi[o].ON_minterms; ++on) {
+            const int *a = pi[o].ON_set + (size_t)on * inputs;
+            for (int off = 0; off < pi[o].OFF_minterms; ++off) {
+                const int *b = pi[o].OFF_set + (size_t)off * inputs;
+                int i = 0;
+                while (i < inputs && !(a[i] && b[i] && a[i] != b[i])) ++i;
+                if (i == inputs) return false;
+            }
+        }
+    }
+    return true;
+}
+
+typedef enum { PATTERNS_VALID, MISSED_ON, HIT_OFF, CHECK_STOPPED } PatternCheck;
+
+/* Search for an uncovered part of one ON pattern. Split only on a free
+ * literal of a compatible term. A term containing the current region
+ * discharges that entire branch. The stack stores at most one input per level. */
+static PatternCheck uncovered_point(const int *pattern, int inputs, const int *cover,
+                                    int terms, int *point, int *stack, NsatBudget *b)
+{
+    if (!nsat_copy(b, point, pattern, (size_t)inputs * sizeof(int))) return CHECK_STOPPED;
+    int depth = 0;
+    for (;;) {
+        int split = -1;
+        bool covered = false;
+        for (int t = 0; t < terms; ++t) {
+            int free_input = -1;
+            int i = 0;
+            for (; i < inputs; ++i) {
+                if (!nsat_work(b, 1)) return CHECK_STOPPED;
+                int value = cover[(size_t)i * terms + t];
+                if (!value) continue;
+                if (point[i] && point[i] != value) break;
+                if (!point[i]) free_input = i;
+            }
+            if (i < inputs) continue;
+            if (free_input < 0) { covered = true; break; }
+            split = free_input;
+        }
+        if (!covered) {
+            if (split < 0) {
+                for (int i = 0; i < inputs; ++i) if (!point[i]) point[i] = 1;
+                return MISSED_ON;
+            }
+            stack[depth++] = split;
+            point[split] = 1;
+            continue;
+        }
+        while (depth && point[stack[depth - 1]] == 2) point[stack[--depth]] = 0;
+        if (!depth) return PATTERNS_VALID;
+        point[stack[depth - 1]] = 2;
+    }
+}
+
+static PatternCheck check_pattern_cover(const PIstorage *pi, int inputs, const int *cover,
+                                        int terms, int *point, int *stack, NsatBudget *b)
+{
+    if (terms < 0 || (terms && !cover)) {
+        nsat_stop(b, NSAT_ERROR, NSAT_STOP_INPUT);
+        return CHECK_STOPPED;
+    }
+    for (size_t i = 0; i < (size_t)inputs * terms; ++i) {
+        if (!nsat_work(b, 1)) return CHECK_STOPPED;
+        if (cover[i] < 0 || cover[i] > 2) {
+            nsat_stop(b, NSAT_ERROR, NSAT_STOP_INPUT);
+            return CHECK_STOPPED;
+        }
+    }
+    for (int z = 0; z < pi->OFF_minterms; ++z) {
+        const int *row = pi->OFF_set + (size_t)z * inputs;
+        for (int t = 0; t < terms; ++t) {
+            int i = 0;
+            for (; i < inputs; ++i) {
+                if (!nsat_work(b, 1)) return CHECK_STOPPED;
+                int v = cover[(size_t)i * terms + t];
+                if (row[i] && v && row[i] != v) break;
+                point[i] = row[i] ? row[i] : v ? v : 1;
+            }
+            if (i == inputs) return HIT_OFF;
+        }
+    }
+    for (int r = 0; r < pi->ON_minterms; ++r) {
+        PatternCheck status = uncovered_point(pi->ON_set + (size_t)r * inputs, inputs,
+                                             cover, terms, point, stack, b);
+        if (status != PATTERNS_VALID) return status;
+    }
+    return PATTERNS_VALID;
+}
+
+typedef struct { int *rows; int count, capacity; } WitnessSet;
+
+/* Each appended point is a concrete member of its original care set. */
+static bool append_witness(WitnessSet *set, const int *point, int inputs, NsatBudget *b)
+{
+    size_t width = (size_t)inputs * sizeof(int);
+    if (set->count == set->capacity) {
+        if (set->capacity > INT_MAX / 2)
+            return nsat_stop(b, NSAT_UNKNOWN, NSAT_STOP_MEMORY);
+        int count = set->capacity ? 2 * set->capacity : 1;
+        int *rows = nsat_alloc(b, (size_t)count, width);
+        if (!rows) return false;
+        if (!nsat_copy(b, rows, set->rows, (size_t)set->count * width)) {
+            nsat_free(b, rows, (size_t)count * width);
+            return false;
+        }
+        nsat_free(b, set->rows, (size_t)set->capacity * width);
+        set->rows = rows;
+        set->capacity = count;
+    }
+    if (!nsat_work(b, inputs)) return false;
+    int *dest = set->rows + (size_t)set->count++ * inputs;
+    for (int i = 0; i < inputs; ++i) dest[i] = point[i] ? point[i] : 1;
+    return true;
+}
+
+static bool certify_patterns(PIstorage *pi, int inputs, int output, const SystematicBudget *config,
+                             NsatCoverStrengthening mode)
+{
+    double seconds = config->shared_seconds > 0 ? config->shared_seconds : config->sat_seconds;
+    double deadline = monotonic_seconds() + seconds;
+    NsatResources resources = {.work_limit = config->work, .memory_limit = NATIVE_MEMORY_LIMIT};
+    NsatBudget b = {.limits = {.shared = &resources, .poll = expired, .context = &deadline}};
+    /* A cardinality-floor proof needs no SAT call, including when that stage is disabled. */
+    if (seconds == 0.0 && pi->solmin <= 1) b.limits.poll = NULL;
+    size_t bytes = (size_t)inputs * sizeof(int);
+    int *point = nsat_alloc(&b, inputs, sizeof(int));
+    int *stack = nsat_alloc(&b, inputs, sizeof(int));
+    WitnessSet on = {0}, off = {0};
+    int lower = pi->ON_minterms > 0, proof_target = 0;
+    unsigned query = 0;
+    uint64_t decisive_work = 0;
+    char target_text[32] = "na", query_id[32] = "na", work_text[32] = "na", limit[32] = "unlimited";
+    const char *status = "unproved", *method = "none";
+    if (!point || !stack) goto done;
+    PatternCheck check = check_pattern_cover(pi, inputs, pi->solution, pi->solmin, point, stack, &b);
+    if (check != PATTERNS_VALID) {
+        if (check != CHECK_STOPPED) status = "invalid-cover";
+        goto done;
+    }
+    if (pi->solmin == lower) { method = "cardinality-floor"; goto certified; }
+    if (!pi->ON_minterms || !pi->OFF_minterms) goto done;
+
+    /* Seed with one completion per source pattern. SAT solves a relaxation:
+     * checked UNSAT here excludes the target on the original function too. */
+    for (int r = 0; r < pi->ON_minterms; ++r)
+        if (!append_witness(&on, pi->ON_set + (size_t)r * inputs, inputs, &b)) goto done;
+    for (int r = 0; r < pi->OFF_minterms; ++r)
+        if (!append_witness(&off, pi->OFF_set + (size_t)r * inputs, inputs, &b)) goto done;
+
+    while (nsat_poll(&b)) {
+        int target = pi->solmin - 1;
+        PIstorage trial = {.ON_set = on.rows, .OFF_set = off.rows, .ON_minterms = on.count,
+                           .OFF_minterms = off.count, .solmin = pi->solmin};
+        CoverSession session = {0}; /* Refinement changes the original clauses. */
+        uint64_t before = resources.work;
+        NsatStatus sat = sat_target(&trial, inputs, output, target, ++query, b.limits, mode, &session);
+        close_session(&session);
+        if (sat == NSAT_UNSAT) {
+            lower = pi->solmin;
+            proof_target = target;
+            decisive_work = resources.work - before;
+            method = "pattern-native-rup";
+            goto certified;
+        }
+        if (sat != NSAT_SAT) { free(trial.solution); break; }
+        check = check_pattern_cover(pi, inputs, trial.solution, target, point, stack, &b);
+        if (check == PATTERNS_VALID) {
+            free(pi->solution);
+            pi->solution = trial.solution;
+            pi->solmin = target;
+            if (target == lower) { method = "cardinality-floor"; goto certified; }
+        } else {
+            free(trial.solution);
+            if (check == CHECK_STOPPED ||
+                !append_witness(check == MISSED_ON ? &on : &off, point, inputs, &b)) break;
+        }
+    }
+    goto done;
+certified:
+    status = "certified";
+done:
+    if (proof_target) {
+        snprintf(target_text, sizeof(target_text), "%d", proof_target);
+        snprintf(query_id, sizeof(query_id), "%d.%u", output, query);
+        snprintf(work_text, sizeof(work_text), "%" PRIu64, decisive_work);
+    }
+    if (config->work) snprintf(limit, sizeof(limit), "%" PRIu64, config->work);
+    fprintf(stderr, "CCUBES_SYSTEMATIC_CERTIFICATE output=%d scope=scalar cover=%d status=%s "
+            "method=%s schema_ver=1 model=patterns lower=%d target_k=%s query_id=%s queries=%u "
+            "on_witnesses=%d off_witnesses=%d work_used=%s work_limit=%s output_work_used=%" PRIu64 " stop_reason=%s\n",
+            output, pi->solmin, status, method, lower, target_text, query_id, query,
+            on.count, off.count, work_text, limit,
+            resources.work, stop_name(resources.stop));
+    nsat_free(&b, on.rows, (size_t)on.capacity * bytes);
+    nsat_free(&b, off.rows, (size_t)off.capacity * bytes);
+    nsat_free(&b, point, bytes);
+    nsat_free(&b, stack, bytes);
+    return strcmp(status, "certified") == 0;
+}
+
 static bool systematic_certify_cover(PIstorage *pi, int inputs, int output,
                                      int threads, const SystematicBudget *budget,
                                      NsatCoverStrengthening mode, bool reuse)
 {
+    if (has_patterns(pi, inputs)) return certify_patterns(pi, inputs, output, budget, mode);
     const bool shared = budget->shared_seconds > 0.0;
     double deadline = 0.0;
     double *pricing_deadline = NULL;

@@ -15,6 +15,9 @@ typedef struct {
     bool separate_verifier;
 } SystematicBudget;
 
+/* Check ON/OFF disjointness before ordinary generation on ternary input. */
+bool systematic_patterns_disjoint(const PIstorage *pi, int inputs, int outputs);
+
 /* Certify the decoded cover in pi->solution. An improvement may replace
  * it with a smaller transposed cover. This operation is per scalar output. */
 bool systematic_certify_outputs(PIstorage *pi, int ninputs, int noutputs,

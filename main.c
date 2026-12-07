@@ -1282,8 +1282,9 @@ int main(int argc, char *argv[])
         return 1;
     }
 
-    if (!binary_points_supported && CERTIFY_SYSTEMATIC) {
-        fprintf(stderr, "Error: --certify-systematic requires nonconflicting binary point rows.\n");
+    if (!binary_points_supported && CERTIFY_SYSTEMATIC &&
+        !systematic_patterns_disjoint(PInfo, ninputs, noutputs)) {
+        fprintf(stderr, "Error: --certify-systematic requires disjoint ON and OFF patterns.\n");
         free(chk_stop_counter);
         cleanup(PInfo, NULL);
         return 1;
@@ -2169,7 +2170,7 @@ int main(int argc, char *argv[])
         fprintf(
             stderr,
             "Notice: input-dash pattern rows detected; using heuristic plateau stopping. "
-            "Certified stopping is unavailable.\n"
+            "Complete-prime stopping requires point rows.\n"
         );
     }
 
