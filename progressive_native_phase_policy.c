@@ -13,6 +13,7 @@
 
 #define PROGRESSIVE_NATIVE_PHASE_FIRST_CHECKPOINT_ROUND UINT64_C(8)
 #define PROGRESSIVE_NATIVE_PHASE_RATE_SAMPLE_ROUNDS UINT64_C(3)
+#define PROGRESSIVE_NATIVE_PHASE_PLATEAU_NANOSECONDS UINT64_C(180000000000)
 #define PROGRESSIVE_NATIVE_SOFT_TARGET_SHARE 0.05
 #define PROGRESSIVE_NATIVE_SOFT_TARGET_MINIMUM_ROUNDS 1.0
 #define PROGRESSIVE_NATIVE_SOFT_TARGET_MAXIMUM_ROUNDS 4.0
@@ -41,6 +42,16 @@ bool progressive_native_phase_policy_ready(
     return
         completed_pricing_rounds >=
         PROGRESSIVE_NATIVE_PHASE_RATE_SAMPLE_ROUNDS;
+}
+
+bool progressive_native_phase_cardinality_plateau_reached(
+    uint64_t last_improvement_nanoseconds,
+    uint64_t now_nanoseconds
+) {
+    return last_improvement_nanoseconds > 0 &&
+        now_nanoseconds >= last_improvement_nanoseconds &&
+        now_nanoseconds - last_improvement_nanoseconds >=
+            PROGRESSIVE_NATIVE_PHASE_PLATEAU_NANOSECONDS;
 }
 
 double progressive_native_soft_target_grace_seconds(

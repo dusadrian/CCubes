@@ -72,6 +72,7 @@ typedef struct {
     int recent_round_count;
     int recent_round_next;
     int observed_cardinality;
+    uint64_t last_cardinality_improvement_nanoseconds;
     uint64_t pending_improvement_nanoseconds;
     uint64_t base_deadline;
 } NativeSoftTarget;
@@ -229,8 +230,10 @@ static bool observe_native_soft_target(
     }
     if (result->cardinality < target->observed_cardinality) {
         target->observed_cardinality = result->cardinality;
-        target->pending_improvement_nanoseconds =
+        target->last_cardinality_improvement_nanoseconds =
             native_monotonic_nanoseconds();
+        target->pending_improvement_nanoseconds =
+            target->last_cardinality_improvement_nanoseconds;
     }
     if (
         target->grace_seconds <= 0.0 ||
@@ -3007,8 +3010,11 @@ ProgressiveCoverStatus progressive_native_cover_run(
         .grace_seconds = 0.0,
         .requested_seconds = options->time_limit_seconds,
         .observed_cardinality = result->cardinality,
+        .last_cardinality_improvement_nanoseconds = native_monotonic_nanoseconds(),
         .base_deadline = deadline
     };
+    const bool limit_cardinality_plateau =
+        deadline == 0 && !options->unlimited_tail_growth;
 
     result->native_soft_target_grace_seconds = 0.0;
     fprintf(
@@ -3054,6 +3060,25 @@ resume_native_pricing:
         );
         if (status != PROGRESSIVE_COVER_OK) goto cleanup;
         const uint64_t round_started = native_monotonic_nanoseconds();
+        if (limit_cardinality_plateau &&
+            progressive_native_phase_cardinality_plateau_reached(
+                soft_target.last_cardinality_improvement_nanoseconds,
+                round_started
+            )
+        ) {
+            fprintf(
+                stderr,
+                "CCUBES_PROGRESSIVE_NATIVE_PLATEAU round=%d cover=%d "
+                "columns=%d stagnant_seconds=%.3f\n",
+                round - 1,
+                result->cardinality,
+                master.count,
+                (double)(round_started -
+                    soft_target.last_cardinality_improvement_nanoseconds) / 1e9
+            );
+            result->stop_reason = PROGRESSIVE_STOP_STABLE;
+            break;
+        }
         const int round_start_cardinality = result->cardinality;
         const int round_start_columns = master.count;
         bool phase_checkpoint_this_round = false;

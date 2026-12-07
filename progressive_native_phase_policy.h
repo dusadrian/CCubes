@@ -67,6 +67,12 @@ bool progressive_native_phase_policy_ready(
     uint64_t completed_pricing_rounds
 );
 
+/* The default unbudgeted search checks this limit before another round. */
+bool progressive_native_phase_cardinality_plateau_reached(
+    uint64_t last_improvement_nanoseconds,
+    uint64_t now_nanoseconds
+);
+
 /*
  * Automatic runs treat their configured limit as a target.  A real
  * cardinality improvement near that target earns a rolling grace window.
