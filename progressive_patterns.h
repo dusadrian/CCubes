@@ -15,7 +15,17 @@ ProgressiveCoverStatus progressive_pattern_cover(const PIstorage *rows,
                                                  const ProgressiveCoverOptions *options,
                                                  ProgressiveCoverResult *result);
 
-void progressive_pattern_joint_finish(PIstorage *outputs, int width, int count,
-                                      const ProgressiveCoverOptions *options);
+/* Run while the normalized rows and retained native columns are available. */
+bool progressive_large_chart_eligible(const WeightedMMCSPreparedRows *p, int columns, int k);
+void progressive_large_chart(const WeightedMMCSPreparedRows *p, int columns, const int *patterns,
+                             const uint64_t *coverage, int limit, size_t memory,
+                             ProgressiveCoverResult *result);
+
+void progressive_finish_outputs(PIstorage *outputs, int width, int count, bool binary_points,
+                                const ProgressiveCoverOptions *options, ProgressiveCoverResult *results);
+
+/* Run after scalar selection and any requested proofs on binary point rows. */
+void ordinary_binary_finish(PIstorage *outputs, int width, int count, int threads,
+                            bool preserve_counts);
 
 #endif

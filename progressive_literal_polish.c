@@ -120,6 +120,8 @@ static int select_forced_literals(PolishCoverSearch *search, uint64_t *remaining
             repeated |= seen & excluded;
             seen |= excluded;
         }
+        /* A reassigned group can have an OFF point inside its hull. */
+        if (remaining[word] & ~seen) return search->best;
         unique[word] = seen & ~repeated;
     }
 
@@ -374,11 +376,10 @@ typedef struct {
     atomic_uint_fast64_t next_cube;      /* dynamic work claim */
 } PolishProposalContext;
 
-static void propose_cube(
-    PolishProposalContext *context,
-    int cube,
-    int worker_id
-) {
+/* Fit a legal cube to the worker's required ON rows. Zero means no
+ * support below the exclusive limit was found. OFF is nonempty. */
+static int fit_rows(PolishProposalContext *context, int worker_id, int private_count,
+                    int support, uint64_t node_limit, uint64_t *nodes, unsigned char *limited) {
     const int ninputs = context->ninputs;
     const int on_words = context->on_words;
     const int off_words = context->off_words;
@@ -410,26 +411,6 @@ static void propose_cube(
             (size_t)worker_id * ((size_t)ninputs + 1u) * (size_t)ninputs
         ]
         : NULL;
-
-    int support = 0;
-    for (int input = 0; input < ninputs; ++input) {
-        support += context->solution[
-            (size_t)input * (size_t)context->cardinality + (size_t)cube
-        ] != 0;
-    }
-    if (support <= 1) return;
-
-    const uint64_t *own = &context->coverage[
-        (size_t)cube * (size_t)on_words
-    ];
-    const int private_count = private_rows_from_counts(
-        own,
-        context->cover_counts,
-        context->on_rows,
-        on_words,
-        private_rows
-    );
-    if (private_count <= 0) return;
 
     int candidates = 0;
     for (int input = 0; input < ninputs; ++input) {
@@ -463,7 +444,8 @@ static void propose_cube(
         }
         candidate_input[candidates++] = input;
     }
-    if (candidates <= 0) return;
+    if (candidates <= 0) return 0;
+    if (support > candidates + 1) support = candidates + 1;
 
     uint64_t *remaining = remaining_stack;
     for (int word = 0; word < off_words; ++word) {
@@ -487,22 +469,57 @@ static void propose_cube(
         .excluded_next = pattern,
         .active_stack = active_stack,
         .nodes = 0,
-        .node_limit = context->node_limit,
+        .node_limit = node_limit,
         .limit_reached = false
     };
     const int forced = select_forced_literals(&search, remaining);
-    if (forced >= support) return;
+    if (forced >= support) return 0;
     for (int i = 0; i < candidates; ++i) search.excluded_next[i] = POLISH_AVAILABLE;
     polish_cover_search(&search, remaining, active_stack, candidates, forced, false);
-    context->proposal_nodes[cube] = search.nodes;
-    context->proposal_limited[cube] = search.limit_reached ? 1 : 0;
-    if (search.best >= support) return;
+    *nodes = search.nodes;
+    *limited = search.limit_reached;
+    if (search.best >= support) return 0;
 
     memset(pattern, 0, (size_t)ninputs * sizeof(int));
     for (int pick = 0; pick < search.best; ++pick) {
         const int input = candidate_input[best_choice[pick]];
         pattern[input] = agreement[input];
     }
+    return search.best;
+}
+
+static void propose_cube(
+    PolishProposalContext *context,
+    int cube,
+    int worker_id
+) {
+    const int ninputs = context->ninputs;
+    const int on_words = context->on_words;
+    uint64_t *private_rows = context->private_rows + (size_t)worker_id * on_words;
+    int *pattern = context->pattern + (size_t)worker_id * ninputs;
+    int support = 0;
+    for (int input = 0; input < ninputs; ++input) {
+        support += context->solution[
+            (size_t)input * (size_t)context->cardinality + (size_t)cube
+        ] != 0;
+    }
+    if (support <= 1) return;
+
+    const uint64_t *own = &context->coverage[
+        (size_t)cube * (size_t)on_words
+    ];
+    const int private_count = private_rows_from_counts(
+        own,
+        context->cover_counts,
+        context->on_rows,
+        on_words,
+        private_rows
+    );
+    if (private_count <= 0) return;
+
+    int best = fit_rows(context, worker_id, private_count, support, context->node_limit,
+                        &context->proposal_nodes[cube], &context->proposal_limited[cube]);
+    if (!best) return;
     uint64_t *candidate_coverage = &context->proposal_coverage[
         (size_t)cube * (size_t)on_words
     ];
@@ -518,7 +535,7 @@ static void propose_cube(
         pattern,
         (size_t)ninputs * sizeof(int)
     );
-    context->proposal_support[cube] = search.best;
+    context->proposal_support[cube] = best;
     context->proposal_valid[cube] = 1;
 }
 
@@ -575,7 +592,120 @@ static void update_cover_counts(
     }
 }
 
-bool progressive_literal_polish(
+/* A pair must retain the points covered by these two cubes and by no
+ * other cube. This includes rows with two owners as well as private rows.
+ * Keep the residual small enough to enumerate its bipartitions. */
+#define PAIR_MAX_ROWS 12
+
+static int pair_residual(const PolishProposalContext *c, int a, int b, int *rows) {
+    const uint64_t *left = c->coverage + (size_t)a * c->on_words;
+    const uint64_t *right = c->coverage + (size_t)b * c->on_words;
+    int count = 0;
+    for (int w = 0; w < c->on_words; ++w) {
+        uint64_t bits = left[w] | right[w];
+        while (bits) {
+            int r = 64 * w + __builtin_ctzll(bits);
+            uint64_t bit = UINT64_C(1) << (r % 64);
+            int owners = (left[w] & right[w] & bit) ? 2 : 1;
+            if (c->cover_counts[r] == owners) {
+                if (count == PAIR_MAX_ROWS) return 0;
+                rows[count++] = r;
+            }
+            bits &= bits - 1;
+        }
+    }
+    return count;
+}
+
+/* Fit one nonempty group. Reserve one unit for building the OFF masks even
+ * when the hull is infeasible and the support search visits no nodes. */
+static int fit_group(PolishProposalContext *c, const int *rows, unsigned group,
+                     int bound, uint64_t *work, uint64_t *nodes) {
+    if (!*work || bound <= 1) return 0;
+    --*work;
+    if (!*work) return 0;
+    memset(c->private_rows, 0, (size_t)c->on_words * sizeof(uint64_t));
+    for (unsigned bits = group; bits; bits &= bits - 1) {
+        int r = rows[__builtin_ctz(bits)];
+        c->private_rows[r / 64] |= UINT64_C(1) << (r % 64);
+    }
+    uint64_t visited = 0;
+    unsigned char limited = 0;
+    int support = fit_rows(c, 0, __builtin_popcount(group), bound, *work, &visited, &limited);
+    *work = limited ? 0 : *work - visited;
+    /* The recursive search counts the rejected visit that stops it. */
+    *nodes += limited ? visited - 1 : visited;
+    return support;
+}
+
+/* Keep the largest strict saving on this snapshot. The first row always
+ * belongs to the first group, eliminating the symmetric assignment. */
+static int improve_pair(PolishProposalContext *c, int *solution, uint64_t *coverage,
+                        int *counts, uint64_t *work, uint64_t *nodes, int *examined) {
+    const int k = c->cardinality, width = c->ninputs, words = c->on_words;
+    int rows[PAIR_MAX_ROWS], best[2] = {0}, saving = 0;
+    int *winner = c->proposal_patterns;
+    int *left = winner + 2 * (size_t)width;
+    for (int t = 0; t < k; ++t) {
+        int support = 0;
+        for (int i = 0; i < width; ++i) support += solution[(size_t)i * k + t] != 0;
+        c->proposal_support[t] = support;
+    }
+    for (int a = 0; a < k && *work; ++a) {
+        for (int b = a + 1; b < k && *work; ++b) {
+            --*work;
+            ++*examined;
+            int cost = c->proposal_support[a] + c->proposal_support[b];
+            if (cost <= saving + 2) continue;
+            int n = pair_residual(c, a, b, rows);
+            if (n < 2) continue;
+            unsigned all = (1u << n) - 1;
+            unsigned blocked = 0;
+            for (unsigned group = 1; group < all && *work; group += 2) {
+                if (group & blocked) {
+                    --*work;
+                    continue;
+                }
+                int target = cost - saving;
+                if (target <= 2) break;
+                int x = fit_group(c, rows, group, target - 1, work, nodes);
+                if (!x) {
+                    /* Adding rows cannot make a support cheaper. If even
+                     * the anchor alone fails, no split can win. If an
+                     * anchor and one other row fail, keep them apart. */
+                    if (group == 1) break;
+                    if (__builtin_popcount(group) == 2) blocked |= group ^ 1u;
+                    continue;
+                }
+                memcpy(left, c->pattern, (size_t)width * sizeof(int));
+                int y = fit_group(c, rows, all ^ group, target - x, work, nodes);
+                if (!y || !memcmp(left, c->pattern, (size_t)width * sizeof(int))) continue;
+                /* Both products cover required rows, so neither can be a
+                 * duplicate of a term held fixed outside this pair. */
+                best[0] = a;
+                best[1] = b;
+                saving = cost - x - y;
+                memcpy(winner, left, (size_t)width * sizeof(int));
+                memcpy(winner + width, c->pattern, (size_t)width * sizeof(int));
+            }
+        }
+    }
+    if (!saving) return 0;
+    for (int side = 0; side < 2; ++side) {
+        const int *pattern = winner + (size_t)side * width;
+        uint64_t *old = coverage + (size_t)best[side] * words;
+        if (!progressive_pattern_coverage_prepared(c->prepared, pattern, c->proposal_coverage))
+            return -1;
+        update_cover_counts(counts, c->on_rows, words, old, c->proposal_coverage);
+        memcpy(old, c->proposal_coverage, (size_t)words * sizeof(uint64_t));
+        for (int i = 0; i < width; ++i)
+            solution[(size_t)i * k + best[side]] = pattern[i];
+    }
+    return saving;
+}
+
+static bool run_polish(
+    bool pairs,
     const WeightedMMCSPreparedRows *prepared,
     int cardinality,
     int *solution,
@@ -643,12 +773,16 @@ bool progressive_literal_polish(
         return false;
     }
 
+    /* Pair search keeps a winning pair and one temporary left product. */
+    size_t proposal_values = solution_values;
+    size_t proposal_words = pairs ? (size_t)on_words : coverage_words;
+    if (pairs && !polish_checked_mul_size(3, (size_t)ninputs, &proposal_values)) return false;
     size_t fixed_bytes = 0;
     size_t per_worker_bytes = 0;
     size_t active_per_worker_bytes = 0;
     bool sizes_valid =
         polish_add_allocation(&fixed_bytes, solution_values, sizeof(int)) &&
-        polish_add_allocation(&fixed_bytes, solution_values, sizeof(int)) &&
+        polish_add_allocation(&fixed_bytes, proposal_values, sizeof(int)) &&
         polish_add_allocation(
             &fixed_bytes,
             coverage_words,
@@ -656,7 +790,7 @@ bool progressive_literal_polish(
         ) &&
         polish_add_allocation(
             &fixed_bytes,
-            coverage_words,
+            proposal_words,
             sizeof(uint64_t)
         ) &&
         polish_add_allocation(
@@ -761,11 +895,11 @@ bool progressive_literal_polish(
     );
     int *cover_counts = (int *)calloc((size_t)on_rows, sizeof(int));
     int *proposal_patterns = (int *)calloc(
-        solution_values,
+        proposal_values,
         sizeof(int)
     );
     uint64_t *proposal_coverage = (uint64_t *)calloc(
-        coverage_words,
+        proposal_words,
         sizeof(uint64_t)
     );
     int *proposal_support = (int *)calloc(
@@ -881,6 +1015,14 @@ bool progressive_literal_polish(
     uint64_t nodes = 0;
     bool limit_reached = false;
     int previous_pass_reduced = 0;
+    uint64_t work = node_limit;
+    if (pairs) {
+        /* Charge all passes to one budget. Wide groups and long bitsets
+         * make each support search more expensive. */
+        uint64_t scale = (uint64_t)ninputs * ((uint64_t)on_words + off_words);
+        uint64_t cap = scale ? PROGRESSIVE_PAIR_CELL_BUDGET / scale : 0;
+        if (work > cap) work = cap;
+    }
     while (passes < POLISH_MAX_PASSES) {
         const int reduced_before_pass = reduced;
         passes++;
@@ -917,6 +1059,20 @@ bool progressive_literal_polish(
             .current_choice = current_choice,
             .active_stack = active_stack
         };
+        if (pairs) {
+            int saving = improve_pair(&context, solution, coverage, cover_counts,
+                                      &work, &nodes, &examined);
+            if (saving < 0 || (saving && !progressive_solution_is_valid_prepared(
+                    prepared, cardinality, solution))) {
+                memcpy(solution, original_solution, solution_values * sizeof(int));
+                goto failed;
+            }
+            limit_reached = !work;
+            if (!saving) break;
+            ++reduced;
+            if (!work) break;
+            continue;
+        }
         atomic_store_explicit(
             &context.next_cube,
             0,
@@ -957,14 +1113,16 @@ bool progressive_literal_polish(
             const uint64_t *new_coverage = &proposal_coverage[
                 (size_t)cube * (size_t)on_words
             ];
-            private_rows_from_counts(
+            const int live_private = private_rows_from_counts(
                 old_coverage,
                 cover_counts,
                 on_rows,
                 on_words,
                 commit_private_rows
             );
-            bool live = true;
+            /* An earlier proposal can absorb every private row. Do not
+             * turn this slot into a duplicate of another selected cube. */
+            bool live = live_private > 0;
             for (int word = 0; word < on_words; ++word) {
                 if (commit_private_rows[word] & ~new_coverage[word]) {
                     live = false;
@@ -1022,8 +1180,13 @@ bool progressive_literal_polish(
     }
     if (stats) {
         stats->passes = passes;
-        stats->cubes_examined = examined;
-        stats->cubes_reduced = reduced;
+        if (pairs) {
+            stats->pairs_examined = examined;
+            stats->pairs_replaced = reduced;
+        } else {
+            stats->cubes_examined = examined;
+            stats->cubes_reduced = reduced;
+        }
         stats->proposals = proposals;
         stats->stale_proposals = stale;
         stats->threads_used = threads;
@@ -1058,4 +1221,29 @@ failed:
     free(best_choice); free(current_choice); free(active_stack);
     free(commit_private_rows);
     return false;
+}
+
+bool progressive_literal_polish(
+    const WeightedMMCSPreparedRows *prepared,
+    int cardinality,
+    int *solution,
+    int requested_threads,
+    uint64_t node_limit,
+    uint64_t memory_budget_bytes,
+    ProgressiveLiteralPolishStats *stats
+) {
+    return run_polish(false, prepared, cardinality, solution, requested_threads,
+                      node_limit, memory_budget_bytes, stats);
+}
+
+bool progressive_literal_pair_polish(
+    const WeightedMMCSPreparedRows *prepared, int cardinality, int *solution,
+    uint64_t work_limit, uint64_t memory_budget_bytes, ProgressiveLiteralPolishStats *stats
+) {
+    if (!prepared || cardinality < 2 || prepared->off_rows <= 0) {
+        if (stats) memset(stats, 0, sizeof(*stats));
+        return true;
+    }
+    return run_polish(true, prepared, cardinality, solution, 1, work_limit,
+                      memory_budget_bytes, stats);
 }

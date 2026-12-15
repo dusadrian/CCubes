@@ -7,6 +7,11 @@
 
 #include "utils.h"
 
+/* On binary point rows, return an affordable upper bound on the width
+ * needed for one more product to complete a smaller cover. Return zero
+ * to retain the heuristic stop. */
+int ordinary_plateau_horizon(const PIstorage *pi, int inputs, int level, int first);
+
 /* Per-output state for complete-chart certification. */
 typedef struct {
     bool complete_prime_chart; /* every prime cube geometry is retained */

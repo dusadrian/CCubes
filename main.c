@@ -783,6 +783,30 @@ static bool initialize_run_logging(const CliOptions *options, const char *source
     return true;
 }
 
+/* The first unchanged count ends the normal search. Subsequent levels
+ * belong to the same bounded continuation, even if the cover improves.
+ * The existing checkpoint counter records its age. */
+static bool plateau_stop_due(const PIstorage *pi, int output, int inputs,
+                             int level, int *counter, bool improved,
+                             int threshold, bool check_plateau)
+{
+    if (improved && (!check_plateau || *counter < threshold)) {
+        *counter = 0;
+        return false;
+    }
+    ++*counter;
+    if (*counter < threshold) return false;
+    if (!check_plateau) return true;
+
+    int first = level - *counter + threshold;
+    int horizon = ordinary_plateau_horizon(pi, inputs, level, first);
+    if (!horizon) return true;
+    fprintf(stderr, "CCUBES_PLATEAU_CONTINUE output=%d level=%d cover=%d "
+                    "reason=smaller-cover width_bound=%d\n",
+            output + 1, level, pi->solmin, horizon);
+    return false;
+}
+
 static bool cover_meets_cardinality_floor(const PIstorage *pi) {
     return pi->solmin == (pi->ON_minterms > 0 ? 1 : 0);
 }
@@ -1651,6 +1675,18 @@ int main(int argc, char *argv[])
             debug_close();
             return 1;
         }
+        /* Keep the joint and pair passes on their original inputs. */
+        uint64_t staging = progressive_options.memory_budget_bytes / 4;
+        if (staging > PROGRESSIVE_LITERAL_COVER_BYTES) staging = PROGRESSIVE_LITERAL_COVER_BYTES;
+        progressive_options.deferred_literal_bytes = staging / noutputs;
+        if (noutputs > 1 && heuristic_pattern_supported) {
+            uint64_t candidate_bytes = progressive_options.memory_budget_bytes / 16;
+            if (candidate_bytes > PROGRESSIVE_LITERAL_COVER_BYTES)
+                candidate_bytes = PROGRESSIVE_LITERAL_COVER_BYTES;
+            progressive_options.joint_candidate_bytes = (size_t)(candidate_bytes / noutputs);
+        }
+        progressive_options.large_exchanges = noutputs == 1 && binary_points_supported;
+        if (!progressive_options.deferred_literal_bytes) progressive_options.deferred_literal_bytes = 1;
         ProgressiveCoverStatus progressive_status =
             progressive_cover_run_multi(
             PInfo,
@@ -1676,6 +1712,8 @@ int main(int argc, char *argv[])
                 "CCUBES_PROGRESSIVE_RESULT status=%s\n",
                 progressive_cover_status_name(progressive_status)
             );
+            for (int o = 0; o < noutputs; ++o)
+                progressive_cover_result_destroy(&progressive_results[o]);
             free(progressive_results);
             free(nofvalues);
             free(chk_stop_counter);
@@ -2045,6 +2083,8 @@ int main(int argc, char *argv[])
 
         }
         if (!run_log_check_path(DST_FILE)) {
+            for (int o = 0; o < noutputs; ++o)
+                progressive_cover_result_destroy(&progressive_results[o]);
             free(progressive_results);
             free(nofvalues);
             free(chk_stop_counter);
@@ -2052,9 +2092,10 @@ int main(int argc, char *argv[])
             debug_close();
             return 1;
         }
-        if (noutputs > 1 && !binary_points_supported && heuristic_pattern_supported) {
+        if (heuristic_pattern_supported && (noutputs > 1 || (binary_points_supported && total_connections > 1))) {
             uint64_t joint_start = ccubes_monotonic_nanoseconds();
-            progressive_pattern_joint_finish(PInfo, ninputs, noutputs, &progressive_options);
+            progressive_finish_outputs(PInfo, ninputs, noutputs, binary_points_supported,
+                                       &progressive_options, progressive_results);
             progressive_search_seconds += (ccubes_monotonic_nanoseconds() - joint_start) / 1e9;
             total_connections = 0;
             for (int o = 0; o < noutputs; ++o) total_connections += PInfo[o].solmin;
@@ -2285,6 +2326,8 @@ int main(int argc, char *argv[])
 
     const bool try_one_cube = !RESUME_PATH && !CERTIFIED_MODE && binary_points_supported;
     int cube[ninputs];
+    const bool check_plateau = binary_points_supported && !CERTIFIED_MODE &&
+        !CERTIFY_SYSTEMATIC && options.systematic_sat_overlap <= 0.0;
     int stop_counter[noutputs];
     // Initialize per-output state (allocate only if not resuming)
     for (int o = 0; o < noutputs; o++) {
@@ -2666,8 +2709,11 @@ int main(int argc, char *argv[])
         const bool complete_mmcs_chart = CERTIFIED_MODE;
         int level_start[noutputs];
         bool level_active[noutputs];
+        bool continuation_only = check_plateau;
         for (int o = 0; o < noutputs; ++o) {
             level_active[o] = !PInfo[o].stop_search;
+            if (level_active[o] && stop_counter[o] < STOP_AFTER_EQUALITY)
+                continuation_only = false;
             int start_pi = (k > 1 && PInfo[o].nofpi) ? PInfo[o].nofpi[k - 2] : 0;
             if (start_pi < 0 || start_pi > PInfo[o].foundPI) {
                 start_pi = PInfo[o].foundPI;
@@ -2690,7 +2736,8 @@ int main(int argc, char *argv[])
             !checkpointing &&
             (
                 projection_tasks == 0 ||
-                projection_tasks > CCUBES_AUTO_MMCS_MIN_PROJECTION_TASKS
+                projection_tasks > CCUBES_AUTO_MMCS_MIN_PROJECTION_TASKS ||
+                (continuation_only && projection_tasks >= (uint64_t)ninputs)
             );
         bool attempt_mmcs = complete_mmcs_chart || automatic_mmcs_trial;
         /*
@@ -2716,7 +2763,10 @@ int main(int argc, char *argv[])
                 budget = UINT64_MAX / (uint64_t)k;
             }
             budget *= (uint64_t)k;
-            if (budget < CCUBES_AUTO_MMCS_MIN_NODE_BUDGET) {
+            /* An extra level can have many supports but very few primes.
+             * Try the same exhaustive level generator on these small levels
+             * too, without the usual minimum trial cost. */
+            if (!continuation_only && budget < CCUBES_AUTO_MMCS_MIN_NODE_BUDGET) {
                 budget = CCUBES_AUTO_MMCS_MIN_NODE_BUDGET;
             }
             if (budget > CCUBES_AUTO_MMCS_MAX_NODE_LIMIT) {
@@ -3388,8 +3438,8 @@ int main(int argc, char *argv[])
 
                     boundary_exact &= *solmin <= *prevsolmin;
                     PInfo[o].pi_chart_optimal = boundary_exact;
-                    bool plateau_triggered = false;
-                    if (*solmin < *prevsolmin) {
+                    const bool improved = *solmin < *prevsolmin;
+                    if (improved) {
                         // either solmin is smaller than the previously found solmin,
                         // or it is the very first time a solmin was found
 
@@ -3397,8 +3447,6 @@ int main(int argc, char *argv[])
                         for (int i = 0; i < *solmin; i++) {
                             previndices[i] = indices[i];
                         }
-
-                        stop_counter[o] = 0;
 
                         DBG_TRACE_BLOCK {
                             if (!PInfo[o].stop_search) {
@@ -3410,14 +3458,12 @@ int main(int argc, char *argv[])
                             }
                         }
                     } else {
-                        // the minimum number of PIs did not change in the current level of complexity
-                        // we can safely retain the less complex PIs from the previous level
-                        for (int i = 0; i < *solmin; i++) {
+                        // Retain the previous cover on a tie or a worse boundary.
+                        for (int i = 0; i < *prevsolmin; i++) {
                             indices[i] = previndices[i];
                         }
 
                         *solmin = *prevsolmin;
-                        stop_counter[o]++;
 
                         DBG_TRACE_BLOCK {
                             if (!PInfo[o].stop_search) {
@@ -3428,10 +3474,12 @@ int main(int argc, char *argv[])
                                 fputc('\n', debug_out);
                             }
                         }
-
-                        plateau_triggered = stop_counter[o] >= STOP_AFTER_EQUALITY;
                     }
 
+                    bool plateau_triggered = plateau_stop_due(
+                        &PInfo[o], o, ninputs, k, &stop_counter[o], improved,
+                        STOP_AFTER_EQUALITY, check_plateau && level_active[o]
+                    );
                     PInfo[o].stop_search = certified_stop_policy_decision(
                         certified_states ? &certified_states[o] : NULL,
                         CERTIFIED_MODE,
@@ -3626,15 +3674,15 @@ int main(int argc, char *argv[])
 
                     /*
                      * Pool discovery is useful only at a boundary which may
-                     * terminate the output search. Earlier improvements need
-                     * only their ordinary incumbent and avoid the expensive
-                     * alternative-preserving solve.
+                     * terminate the output search. A gain during a bounded
+                     * continuation can itself be the final boundary.
                      */
                     const bool pool_due =
                         *solmin > 0 &&
                         PInfo[o].prevsolmin > 0 &&
                         PInfo[o].prevsolmin <= ON_minterms &&
-                        *solmin >= PInfo[o].prevsolmin &&
+                        (*solmin >= PInfo[o].prevsolmin ||
+                         (check_plateau && stop_counter[o] >= STOP_AFTER_EQUALITY)) &&
                         stop_counter[o] + 1 >= STOP_AFTER_EQUALITY;
 
                     if (pool_due) {
@@ -3812,15 +3860,12 @@ int main(int argc, char *argv[])
                         }
                     }
 
-                    bool plateau_triggered = false;
-                    if (*solmin < *prevsolmin) {
+                    const bool improved = *solmin < *prevsolmin;
+                    if (improved) {
                         *prevsolmin = *solmin;
                         for (int i = 0; i < *solmin; i++) {
                             previndices[i] = indices[i];
                         }
-
-                        stop_counter[o] = 0;
-
                     } else {
                         if (*solmin == *prevsolmin) {
                             /* Retain the coordinated tied cover. */
@@ -3843,13 +3888,14 @@ int main(int argc, char *argv[])
                             */
                             clear_output_solution_pool(&PInfo[o]);
                         }
-                        stop_counter[o]++;
-
-                        plateau_triggered = stop_counter[o] >= STOP_AFTER_EQUALITY;
                     }
 
                     PInfo[o].pi_chart_optimal = pool_boundary_exact[o];
 
+                    bool plateau_triggered = plateau_stop_due(
+                        &PInfo[o], o, ninputs, k, &stop_counter[o], improved,
+                        STOP_AFTER_EQUALITY, check_plateau && level_active[o]
+                    );
                     PInfo[o].stop_search = certified_stop_policy_decision(
                         certified_states ? &certified_states[o] : NULL,
                         CERTIFIED_MODE,
@@ -4173,6 +4219,13 @@ int main(int argc, char *argv[])
         cleanup(PInfo, buffer);
         debug_close();
         return 1;
+    }
+    if (binary_points_supported) {
+        const bool preserve_counts = CERTIFIED_MODE || CERTIFY_SYSTEMATIC ||
+                                     options.systematic_sat_overlap > 0.0;
+        uint64_t finish_start = ccubes_monotonic_nanoseconds();
+        ordinary_binary_finish(PInfo, ninputs, noutputs, THREADS, preserve_counts);
+        scp_time += (ccubes_monotonic_nanoseconds() - finish_start) / 1e9;
     }
     write_pla_file(DST_FILE, PInfo);
     for (int o = 0; o < noutputs; ++o) {

@@ -11,7 +11,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-int find_one_cube(const PIstorage *pi, int ninputs, int *cube) {
+int find_one_cube(PIstorage *pi, int ninputs, int *cube) {
+    pi->one_cube_forced = false;
     const size_t width = (size_t)ninputs;
     memcpy(cube, pi->ON_set, width * sizeof(*cube));
     int fixed = ninputs;
@@ -25,6 +26,7 @@ int find_one_cube(const PIstorage *pi, int ninputs, int *cube) {
         }
     }
     if (!fixed) return 0;
+    const int hull_width = fixed;
 
     /* Each OFF row needs a mismatch even after expansion. */
     const size_t off_count = (size_t)pi->OFF_minterms;
@@ -60,5 +62,9 @@ int find_one_cube(const PIstorage *pi, int ninputs, int *cube) {
         --fixed;
     }
     free(mismatches);
+    /* A one-cube cover can only use positions common to every ON point.
+     * If none could be dropped, every position is necessary even in the
+     * full hull. No different one-cube solution can be shorter. */
+    pi->one_cube_forced = fixed == hull_width;
     return fixed;
 }

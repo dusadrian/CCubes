@@ -1145,6 +1145,10 @@ ProgressiveCoverStatus progressive_cover_run_multi(
 void progressive_cover_result_destroy(ProgressiveCoverResult *result) {
     if (!result) return;
     free(result->solution);
+    free(result->literal_candidate);
+    free(result->short_literal_candidate);
+    free(result->exchange_candidate);
+    free(result->joint_candidates);
     memset(result, 0, sizeof(*result));
 }
 

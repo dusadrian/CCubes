@@ -24,6 +24,8 @@
 #include "progressive_global_bound.h"
 #include "progressive_greedy_price.h"
 #include "progressive_literal_polish.h"
+#include "progressive_patterns.h"
+#include "literal_cover.h"
 #include "progressive_rwls.h"
 #include "progressive_native_exact_price.h"
 #include "progressive_native_master.h"
@@ -34,7 +36,9 @@
 #include "progressive_validation.h"
 
 #define PROGRESSIVE_NATIVE_RC_TOL 1e-8
-#define PROGRESSIVE_NATIVE_LITERAL_POLISH_NODES 200000
+#define NATIVE_LITERAL_COVER_WORK UINT64_C(262144)
+#define NATIVE_SHORT_COLUMN_WORK UINT64_C(262144)
+#define NATIVE_LITERAL_COVER_CELLS UINT64_C(4000000)
 /* Exact pricing runs for at most this many seconds per call. Its time is
  * added back to the search deadline, so ordinary rounds keep their budget.
  * While the master selects cubes from the latest call, it runs every round;
@@ -487,6 +491,166 @@ static int *selected_patterns_to_solution(
         }
     }
     return solution;
+}
+
+/* Try a different combination of retained columns. A cardinality bound or
+ * a reduced-cost fixing for the unit-cost master cannot prune this search. */
+static int search_literal_chart(
+    const ProgressiveNativeMaster *master,
+    const WeightedMMCSPreparedRows *prepared,
+    const ProgressiveCoverOptions *options,
+    ProgressiveCoverResult *result,
+    int incumbent, uint64_t memory, uint64_t *work, int **deferred, bool expanded
+) {
+    const int k = result->cardinality;
+    const uint64_t bytes = (uint64_t)master->count * sizeof(int);
+    const uint64_t proposal = (uint64_t)k * master->ninputs * sizeof(int);
+    if (bytes >= memory || proposal >= memory) return incumbent;
+    const uint64_t start = native_monotonic_nanoseconds();
+    int *cost = malloc((size_t)bytes);
+    if (!cost) return incumbent;
+    for (int c = 0; c < master->count; ++c) {
+        const int *pattern = master->patterns + (size_t)c * master->ninputs;
+        cost[c] = native_solution_literal_count(master->ninputs, 1, pattern);
+    }
+    const PIChartView chart = {.bits = master->coverage, .words = master->words,
+                               .cov_bits = 64, .rows = master->rows, .cols = master->count};
+    int selected[LITERAL_COVER_MAX_TERMS];
+    LiteralCoverResult search = literal_cover_search(
+        &chart, cost, k, incumbent, selected, *work, (size_t)(memory - bytes)
+    );
+    free(cost);
+    *work = search.complete ? *work - search.work : 0;
+    int after = incumbent;
+    if (search.literals < (uint64_t)incumbent) {
+        int *candidate = selected_patterns_to_solution(master, selected, k);
+        if (candidate && progressive_solution_is_valid_prepared(prepared, k, candidate)) {
+            ProgressiveLiteralPolishStats stats;
+            progressive_literal_polish(prepared, k, candidate, options->requested_threads,
+                                       PROGRESSIVE_LITERAL_POLISH_NODES, memory - proposal, &stats);
+            int literals = native_solution_literal_count(master->ninputs, k, candidate);
+            if (literals < incumbent && progressive_solution_is_valid_prepared(prepared, k, candidate)) {
+                after = literals;
+                if (options->deferred_literal_bytes) *deferred = candidate;
+                else {
+                    free(result->solution);
+                    result->solution = candidate;
+                }
+                candidate = NULL;
+            }
+        }
+        free(candidate);
+    }
+    fprintf(stderr, "%s columns=%d cover=%d literals=%d->%d "
+                    "pool_search=%s nodes=%llu work=%llu seconds=%.6f\n",
+            expanded ? "CCUBES_IPC_SHORT_COVER" : "CCUBES_IPC_LITERAL_COVER",
+            master->count, k, incumbent, after, search.complete ? "complete" : "limited",
+            (unsigned long long)search.nodes, (unsigned long long)search.work,
+            (double)(native_monotonic_nanoseconds() - start) / 1e9);
+    return after;
+}
+
+/* The optional second chart is private to finishing. First protect the result
+ * of searching the unmodified pool, even if the larger search hits a limit. */
+static void native_literal_cover(
+    const PIstorage *pi, const ProgressiveNativeMaster *master,
+    const WeightedMMCSPreparedRows *prepared, const ProgressiveCoverOptions *options,
+    ProgressiveCoverResult *result, int incumbent, uint64_t memory
+) {
+    const int k = result->cardinality, width = master->ninputs;
+    const uint64_t proposal = (uint64_t)k * width * sizeof(int);
+    if (k < 2 || k > LITERAL_COVER_MAX_TERMS || master->count < k ||
+        (uint64_t)master->count * width > NATIVE_LITERAL_COVER_CELLS || incumbent <= k ||
+        (options->deferred_literal_bytes && proposal > options->deferred_literal_bytes)) return;
+    if (memory > PROGRESSIVE_LITERAL_COVER_BYTES) memory = PROGRESSIVE_LITERAL_COVER_BYTES;
+    if (proposal >= memory) return;
+    uint64_t work = NATIVE_LITERAL_COVER_WORK;
+    if (master->count > k)
+        incumbent = search_literal_chart(master, prepared, options, result, incumbent,
+                                         memory, &work, &result->literal_candidate, false);
+    if (!work || incumbent <= k) return;
+    if (result->literal_candidate) {
+        if (proposal * 2 > options->deferred_literal_bytes) return;
+        memory -= proposal;
+    }
+
+    /* Reserve the primary columns first. Extras share a separate block of
+     * at most one slot per ON row and use only leftover generation work. */
+    const int base = master->count;
+    const uint64_t capacity = (uint64_t)base + master->rows;
+    const int words = master->words;
+    const uint64_t cells = capacity * width;
+    if (cells > NATIVE_LITERAL_COVER_CELLS || cells >= NATIVE_SHORT_COLUMN_WORK ||
+        capacity * words > (NATIVE_SHORT_COLUMN_WORK - cells) / master->rows) return;
+    uint64_t scans = cells + capacity * words * master->rows;
+    const size_t stride = (size_t)width * sizeof(int) + (size_t)words * sizeof(uint64_t);
+    size_t bytes = capacity * stride;
+    if (bytes + proposal >= memory) return;
+
+    const uint64_t start = native_monotonic_nanoseconds();
+    const size_t extra = (size_t)master->rows * stride + (size_t)base * sizeof(int);
+    int *costs = NULL;
+    if (bytes + proposal + extra < memory && cells < NATIVE_SHORT_COLUMN_WORK - scans)
+        costs = malloc((size_t)base * sizeof(int));
+    if (costs) {
+        for (int c = 0; c < base; ++c)
+            costs[c] = native_solution_literal_count(width, 1, master->patterns + (size_t)c * width);
+        scans += (size_t)base * width;
+        bytes += extra;
+    }
+    ProgressiveNativeMaster expanded = *master;
+    expanded.index = NULL;
+    expanded.capacity = (int)capacity + (costs ? master->rows : 0);
+    expanded.patterns = malloc((size_t)expanded.capacity * width * sizeof(int));
+    expanded.coverage = malloc((size_t)expanded.capacity * words * sizeof(uint64_t));
+    if (!expanded.patterns || !expanded.coverage) goto done;
+
+    int depth;
+    const PIChartView retained = {.bits = master->coverage, .words = words, .cov_bits = 64,
+                                  .rows = master->rows, .cols = base};
+    ProgressiveSeedTies ties = {
+        .retained_costs = costs, .capacity = costs ? master->rows : 0,
+        .patterns = expanded.patterns + capacity * width,
+        .coverage = expanded.coverage + capacity * words
+    };
+    int generated = progressive_seed_short_columns_with_ties(
+        pi, prepared, &retained, master->max_support, NATIVE_SHORT_COLUMN_WORK - scans, memory - bytes,
+        expanded.patterns + (size_t)base * width, expanded.coverage + (size_t)base * words,
+        &depth, &ties
+    );
+    if (!generated) goto done;
+    memcpy(expanded.patterns, master->patterns, (size_t)base * width * sizeof(int));
+    memcpy(expanded.coverage, master->coverage, (size_t)base * words * sizeof(uint64_t));
+    int shortened = 0;
+    for (int i = 0; i < generated + ties.count; ++i) {
+        int c = i < generated ? base + i : (int)capacity + i - generated;
+        const uint64_t *bits = expanded.coverage + (size_t)c * words;
+        const int *pattern = expanded.patterns + (size_t)c * width;
+        int dest = 0;
+        while (dest < expanded.count &&
+               memcmp(bits, expanded.coverage + (size_t)dest * words, (size_t)words * sizeof(uint64_t)))
+            ++dest;
+        int *target = expanded.patterns + (size_t)dest * width;
+        if (dest < expanded.count) {
+            if (native_solution_literal_count(width, 1, target) <=
+                native_solution_literal_count(width, 1, pattern)) continue;
+            ++shortened;
+        } else {
+            if (dest != c)
+                memcpy(expanded.coverage + (size_t)dest * words, bits, (size_t)words * sizeof(uint64_t));
+            ++expanded.count;
+        }
+        if (dest != c) memcpy(target, pattern, (size_t)width * sizeof(int));
+    }
+    fprintf(stderr, "CCUBES_IPC_SHORT_COLUMNS depth=%d generated=%d added=%d shortened=%d ties=%d seconds=%.6f\n",
+            depth, generated, expanded.count - base, shortened, ties.count,
+            (double)(native_monotonic_nanoseconds() - start) / 1e9);
+    if (expanded.count > base || shortened)
+        search_literal_chart(&expanded, prepared, options, result, incumbent,
+                             memory - bytes, &work, &result->short_literal_candidate, true);
+done:
+    free(costs);
+    progressive_native_master_destroy(&expanded);
 }
 
 static ProgressiveCoverStatus adopt_incumbent(
@@ -3060,6 +3224,21 @@ resume_native_pricing:
         );
         if (status != PROGRESSIVE_COVER_OK) goto cleanup;
         const uint64_t round_started = native_monotonic_nanoseconds();
+        /* Move part of a timed search to rebuilding large covers. Wait for
+         * an eligible incumbent so small outputs retain their entire target.
+         * An explicitly requested terminal reserve remains independent. */
+        if (options->large_exchanges && deadline && !result->native_exchange_reserve_nanoseconds &&
+            !options->greedy_single_pricing_batch &&
+            progressive_large_chart_eligible(&prepared, master.count, result->cardinality)) {
+            double seconds = (options->time_limit_seconds - options->native_terminal_reserve_seconds) / 10;
+            uint64_t reserve = native_deadline_after_seconds(0, seconds < 15.0 ? seconds : 15.0);
+            if (reserve && soft_target.base_deadline > round_started &&
+                soft_target.base_deadline - round_started > reserve) {
+                result->native_exchange_reserve_nanoseconds = reserve;
+                soft_target.base_deadline -= reserve;
+                deadline -= reserve;
+            }
+        }
         if (limit_cardinality_plateau &&
             progressive_native_phase_cardinality_plateau_reached(
                 soft_target.last_cardinality_improvement_nanoseconds,
@@ -4216,7 +4395,7 @@ native_search_finished:
             result->cardinality,
             result->solution,
             options->requested_threads,
-            PROGRESSIVE_NATIVE_LITERAL_POLISH_NODES,
+            PROGRESSIVE_LITERAL_POLISH_NODES,
             polish_memory_budget,
             &polish
         );
@@ -4251,6 +4430,32 @@ native_search_finished:
             (unsigned long long)polish.active_list_bytes,
             polish.seconds
         );
+        native_literal_cover(pi, &master, &prepared, options, result,
+                             polish.literals_after, polish_memory_budget);
+        if (options->large_exchanges && result->cardinality > LITERAL_COVER_MAX_TERMS) {
+            size_t bytes = options->deferred_literal_bytes;
+            if (polish_memory_budget < bytes) bytes = (size_t)polish_memory_budget;
+            progressive_large_chart(&prepared, master.count, master.patterns, master.coverage,
+                                    options->greedy_max_support, bytes, result);
+        }
+    }
+    if (master.count > 0 && options->joint_candidate_bytes) {
+        size_t stride = (size_t)ninputs * sizeof(int);
+        size_t count = options->joint_candidate_bytes / stride;
+        if (count > (size_t)master.count) count = (size_t)master.count;
+        if (count) result->joint_candidates = malloc(count * stride);
+        if (result->joint_candidates) {
+            /* Keep the whole chart when it fits. Otherwise sample across
+             * discovery order, including both old and recent columns. */
+            for (size_t c = 0; c < count; ++c) {
+                size_t source = count > 1
+                    ? (size_t)((uint64_t)c * (master.count - 1) / (count - 1))
+                    : (size_t)master.count - 1;
+                memcpy(result->joint_candidates + c * ninputs,
+                       master.patterns + source * ninputs, stride);
+            }
+            result->joint_candidate_count = (int)count;
+        }
     }
     status = result->resource_limited
         ? PROGRESSIVE_COVER_RESOURCE_LIMIT

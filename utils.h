@@ -59,6 +59,7 @@ typedef struct {
     bool stop_search;
     bool pi_chart_optimal; /* Proof for the retained cover at its final chart. */
     bool ON_set_covered;
+    bool one_cube_forced; /* Every literal in the ON hull has an OFF witness. */
 
     // Input data
     int      *ON_set;

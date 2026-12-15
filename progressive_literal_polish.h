@@ -14,10 +14,16 @@
 
 #include "bounded_mmcs.h"
 
+#define PROGRESSIVE_LITERAL_POLISH_NODES 200000
+#define PROGRESSIVE_PAIR_WORK 200000
+#define PROGRESSIVE_PAIR_CELL_BUDGET UINT64_C(4000000)
+
 typedef struct {
     int passes;
     int cubes_examined;
     int cubes_reduced;
+    int pairs_examined;
+    int pairs_replaced;
     int proposals;
     int stale_proposals;
     int threads_used;
@@ -72,6 +78,15 @@ bool progressive_literal_polish(
     uint64_t node_limit,
     uint64_t memory_budget_bytes,
     ProgressiveLiteralPolishStats *stats
+);
+
+/* Search pairs on a validated binary cover at fixed cardinality. Each pass
+ * chooses a strict combined support improvement. The shared work limit
+ * covers pair scans, group fits and support search nodes across all passes.
+ * The single-cube rollback and memory guarantees also apply here. */
+bool progressive_literal_pair_polish(
+    const WeightedMMCSPreparedRows *prepared, int cardinality, int *solution,
+    uint64_t work_limit, uint64_t memory_budget_bytes, ProgressiveLiteralPolishStats *stats
 );
 
 #endif

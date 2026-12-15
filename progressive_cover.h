@@ -15,11 +15,14 @@
 #define CCUBES_TERMINAL_PATIENCE_DEFAULT 8.0
 #endif
 
+#include <stddef.h>
 #include <stdint.h>
 
 #include "bounded_mmcs.h"
 #include "progressive_global_bound.h"
 #include "utils.h"
+
+#define PROGRESSIVE_LITERAL_COVER_BYTES (16u * 1024u * 1024u)
 
 typedef enum {
     PROGRESSIVE_COVER_OK = 0,
@@ -141,6 +144,14 @@ typedef struct {
 
     ProgressiveCoverIncumbentCallback incumbent_callback;
     void *incumbent_callback_data;
+
+    /* Nonzero reserves up to this many bytes for a separate literal candidate
+     * per output. Zero selects improvements directly for scalar callers. */
+    size_t deferred_literal_bytes;
+    /* Optional per-output staging budget for native joint candidates. */
+    size_t joint_candidate_bytes;
+    /* Stage a final exchange only for a single native point output. */
+    bool large_exchanges;
 } ProgressiveCoverOptions;
 
 typedef struct {
@@ -232,6 +243,7 @@ typedef struct {
      * policies scale against elapsed time when no wall target is configured,
      * instead of degenerating to "unbounded". */
     uint64_t native_started_nanoseconds;
+    uint64_t native_exchange_reserve_nanoseconds;
     int native_repair_budget_skips;
     int native_repair_deadline_stops;
     int native_dual_calls;
@@ -340,6 +352,15 @@ typedef struct {
      * Ownership passes to the caller.
      */
     int *solution;
+    /* Optional validated same-size alternative for joint finishing. */
+    int *literal_candidate;
+    /* Consider after the retained-column proposal to preserve its sharing. */
+    int *short_literal_candidate;
+    /* Cube-major terminal patterns. Released by result_destroy. */
+    int *joint_candidates;
+    int joint_candidate_count;
+    int *exchange_candidate;
+    int exchange_terms;
 } ProgressiveCoverResult;
 
 /*
@@ -379,7 +400,7 @@ ProgressiveCoverStatus progressive_cover_run_with_options(
 /*
  * Execute every output directly. Constant outputs are classified without
  * pricing; nonconstant outputs use independent normalized progressive
- * masters. The caller owns `results[output].solution`.
+ * masters. Release each result with progressive_cover_result_destroy().
  */
 ProgressiveCoverStatus progressive_cover_run_multi(
     const PIstorage *outputs,

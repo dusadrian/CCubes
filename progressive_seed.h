@@ -3,8 +3,10 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stddef.h>
 
 #include "bounded_mmcs.h"
+#include "pichart_view.h"
 
 typedef enum {
     PROGRESSIVE_SEED_OK = 0,
@@ -53,6 +55,32 @@ ProgressiveSeedStatus progressive_seed_build_prepared(
     int max_support,
     uint64_t memory_budget_bytes,
     ProgressiveSeedResult *result
+);
+
+/* One shortest separator per ON row within the affordable depth, preferring
+ * broader ON coverage, then coverage absent from the optional retained
+ * chart while work permits. Supply space for on_rows patterns and masks
+ * in column-major order. Returns the number found, possibly zero. */
+int progressive_seed_short_columns(
+    const PIstorage *pi, const WeightedMMCSPreparedRows *prepared,
+    const PIChartView *retained, int max_support, uint64_t work, size_t memory,
+    int *patterns, uint64_t *coverage, int *depth
+);
+
+/* Optional storage for equally short separators with different coverage.
+ * The caller supplies the retained column costs and capacity slots in each
+ * output array. Only the first count slots are populated. */
+typedef struct {
+    const int *retained_costs;
+    int capacity, count;
+    int *patterns;
+    uint64_t *coverage;
+} ProgressiveSeedTies;
+
+int progressive_seed_short_columns_with_ties(
+    const PIstorage *pi, const WeightedMMCSPreparedRows *prepared,
+    const PIChartView *retained, int max_support, uint64_t work, size_t memory,
+    int *patterns, uint64_t *coverage, int *depth, ProgressiveSeedTies *ties
 );
 
 bool progressive_seed_pattern_is_valid(

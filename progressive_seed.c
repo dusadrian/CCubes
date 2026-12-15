@@ -248,6 +248,70 @@ static bool seed_next_combination(
     return false;
 }
 
+typedef struct {
+    const PIChartView *retained;
+    uint64_t *best;
+    uint64_t work, tie_work;
+    ProgressiveSeedTies *ties;
+} ShortColumn;
+
+static bool seed_has_coverage(const PIChartView *chart, const uint64_t *mask) {
+    for (int c = 0; c < chart->cols; ++c)
+        if (!memcmp(chart->bits + (size_t)c * chart->words, mask,
+                    (size_t)chart->words * sizeof(uint64_t))) return true;
+    return false;
+}
+
+/* Only break exact ties. If we cannot afford both membership checks,
+ * preserve the seed routine's stable input order. */
+static bool prefer_new_coverage(ShortColumn *column, const uint64_t *candidate) {
+    if (!column || !column->retained) return false;
+    const PIChartView *chart = column->retained;
+    const uint64_t scans = 2ULL * chart->cols * chart->words;
+    if (scans > column->work) return false;
+    column->work -= scans;
+    return seed_has_coverage(chart, column->best) && !seed_has_coverage(chart, candidate);
+}
+
+/* A narrower ON mask can complete a better combination. Keep alternatives
+ * from the same minimum support level, discarding those already covered by
+ * a column of no greater cost. The mask losing the tie may be the previous
+ * winner (selected) or the current combination (indices). */
+static void keep_tied_separator(
+    ShortColumn *column, const int *anchor, int width, int support,
+    const uint64_t *mask, const unsigned char *selected, const int *indices
+) {
+    ProgressiveSeedTies *ties = column->ties;
+    if (!ties || ties->count == ties->capacity) return;
+    const PIChartView *chart = column->retained;
+    const int words = chart->words;
+    /* Include the later merge into the expanded chart in this charge. */
+    const uint64_t checks = (2ULL * chart->cols + chart->rows +
+                             ties->capacity + ties->count) * words + 3ULL * width;
+    if (checks > column->tie_work) return;
+    column->tie_work -= checks;
+    for (int i = 0; i < chart->cols; ++i) {
+        if (ties->retained_costs[i] > support) continue;
+        const uint64_t *other = chart->bits + (size_t)i * words;
+        int w = 0;
+        while (w < words && !(mask[w] & ~other[w])) ++w;
+        if (w == words) return;
+    }
+    for (int i = 0; i < ties->count; ++i)
+        if (!memcmp(mask, ties->coverage + (size_t)i * words, (size_t)words * sizeof(uint64_t)))
+            return;
+
+    int *pattern = ties->patterns + (size_t)ties->count * width;
+    if (selected) {
+        for (int i = 0; i < width; ++i) pattern[i] = selected[i] ? anchor[i] : 0;
+    } else {
+        memset(pattern, 0, (size_t)width * sizeof(int));
+        for (int i = 0; i < support; ++i) pattern[indices[i]] = anchor[indices[i]];
+    }
+    memcpy(ties->coverage + (size_t)ties->count * words, mask, (size_t)words * sizeof(uint64_t));
+    ++ties->count;
+}
+
 static bool seed_find_bounded_separator(
     const int *anchor_row,
     int ninputs,
@@ -263,7 +327,8 @@ static bool seed_find_bounded_separator(
     uint64_t *candidate_coverage,
     unsigned char *selected,
     int *indices,
-    int *selected_count
+    int *selected_count,
+    ShortColumn *column
 ) {
     if (selected_count) *selected_count = 0;
     if (
@@ -277,7 +342,6 @@ static bool seed_find_bounded_separator(
         off_words <= 0 ||
         !on_columns ||
         !off_columns ||
-        !uncovered ||
         !blocked ||
         !candidate_coverage ||
         !selected ||
@@ -342,14 +406,22 @@ static bool seed_find_bounded_separator(
             uint64_t newly_covered = 0;
             for (int word = 0; word < on_words; ++word) {
                 newly_covered += (uint64_t)__builtin_popcountll(
-                    candidate_coverage[word] & uncovered[word]
+                    candidate_coverage[word] & (uncovered ? uncovered[word] : UINT64_MAX)
                 );
             }
-            if (!found || newly_covered > best_uncovered) {
+            const bool better = !found || newly_covered > best_uncovered ||
+                (newly_covered == best_uncovered && prefer_new_coverage(column, candidate_coverage));
+            if (found && column && column->ties)
+                keep_tied_separator(column, anchor_row, ninputs, support,
+                                    better ? column->best : candidate_coverage,
+                                    better ? selected : NULL, indices);
+            if (better) {
                 memset(selected, 0, (size_t)ninputs);
                 for (int literal = 0; literal < support; ++literal) {
                     selected[indices[literal]] = 1;
                 }
+                if (column)
+                    memcpy(column->best, candidate_coverage, (size_t)on_words * sizeof(uint64_t));
                 best_uncovered = newly_covered;
                 found = true;
             }
@@ -360,6 +432,80 @@ static bool seed_find_bounded_separator(
         }
     }
     return false;
+}
+
+/* Budget complete support levels across all anchors. The work estimate
+ * includes the OFF exclusion and ON coverage scans for every combination.
+ * Charge before advancing so the last level has the same tie rules for
+ * every row and a large binomial coefficient cannot overflow. */
+int progressive_seed_short_columns_with_ties(
+    const PIstorage *pi, const WeightedMMCSPreparedRows *prepared,
+    const PIChartView *retained, int max_support, uint64_t work, size_t memory,
+    int *patterns, uint64_t *coverage, int *depth, ProgressiveSeedTies *ties
+) {
+    if (ties) ties->count = 0;
+    if (!depth) return 0;
+    *depth = 0;
+    if (!pi || !pi->ON_set || !prepared || !patterns || !coverage ||
+        !prepared->on_columns || !prepared->off_columns) return 0;
+    const int width = prepared->ninputs;
+    const int rows = prepared->on_rows, off = prepared->off_rows;
+    const int ow = prepared->on_column_words, fw = prepared->off_column_words;
+    if (width < 1 || rows < 1 || off < 1 || max_support < 0 ||
+        rows != pi->ON_minterms || off != pi->OFF_minterms ||
+        ow != 1 + (rows - 1) / 64 || fw != 1 + (off - 1) / 64) return 0;
+
+    if (retained && (!retained->bits || retained->cols <= 0 || retained->cov_bits != 64 ||
+                     retained->rows != rows || retained->words != ow)) return 0;
+    enum { limit = 5 };
+    int indices[limit];
+    uint64_t combinations = 1, per_row = work / rows;
+    for (int k = 1; k <= limit && k <= width && (!max_support || k <= max_support); ++k) {
+        if (combinations > UINT64_MAX / (width - k + 1)) break;
+        combinations = combinations * (width - k + 1) / k;
+        const uint64_t scans = (uint64_t)(k + 2) * (ow + fw);
+        if (combinations > per_row / scans) break;
+        per_row -= combinations * scans;
+        *depth = k;
+    }
+    if (!*depth || (uint64_t)width + (uint64_t)(ow + fw) * sizeof(uint64_t) > memory)
+        return 0;
+    unsigned char *selected = malloc((size_t)width);
+    uint64_t *scratch = malloc((size_t)(ow + fw) * sizeof(uint64_t));
+    ShortColumn column = {.retained = retained, .work = per_row * rows};
+    if (ties && retained && ties->capacity > 0 && ties->retained_costs &&
+        ties->patterns && ties->coverage) {
+        column.ties = ties;
+        column.tie_work = column.work / 2;
+        column.work -= column.tie_work;
+    }
+    int count = 0;
+    if (selected && scratch) {
+        for (int r = 0; r < rows; ++r) {
+            const int *anchor = pi->ON_set + (size_t)r * width;
+            int support;
+            column.best = coverage + (size_t)count * ow;
+            if (!seed_find_bounded_separator(
+                    anchor, width, *depth, rows, off, ow, fw,
+                    prepared->on_columns, prepared->off_columns, NULL,
+                    scratch, scratch + fw, selected, indices, &support, &column)) continue;
+            int *pattern = patterns + (size_t)count * width;
+            for (int i = 0; i < width; ++i) pattern[i] = selected[i] ? anchor[i] : 0;
+            ++count;
+        }
+    }
+    free(scratch);
+    free(selected);
+    return count;
+}
+
+int progressive_seed_short_columns(
+    const PIstorage *pi, const WeightedMMCSPreparedRows *prepared,
+    const PIChartView *retained, int max_support, uint64_t work, size_t memory,
+    int *patterns, uint64_t *coverage, int *depth
+) {
+    return progressive_seed_short_columns_with_ties(pi, prepared, retained, max_support,
+                                                    work, memory, patterns, coverage, depth, NULL);
 }
 
 static ProgressiveSeedStatus seed_build(
@@ -655,7 +801,8 @@ static ProgressiveSeedStatus seed_build(
                 candidate_coverage,
                 selected,
                 selection_order,
-                &bounded_support
+                &bounded_support,
+                NULL
             )
         ) {
             goto INVALID;
