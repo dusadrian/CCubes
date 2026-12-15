@@ -1687,6 +1687,7 @@ int main(int argc, char *argv[])
         }
         progressive_options.large_exchanges = noutputs == 1 && binary_points_supported;
         if (!progressive_options.deferred_literal_bytes) progressive_options.deferred_literal_bytes = 1;
+        const uint64_t search_started = ccubes_monotonic_nanoseconds();
         ProgressiveCoverStatus progressive_status =
             progressive_cover_run_multi(
             PInfo,
@@ -1723,7 +1724,9 @@ int main(int argc, char *argv[])
         }
 
         long long total_connections = 0;
-        double progressive_search_seconds = 0.0;
+        /* Output searches can overlap. Count their elapsed interval once. */
+        double progressive_search_seconds =
+            (ccubes_monotonic_nanoseconds() - search_started) / 1e9;
         for (int output = 0; output < noutputs; ++output) {
             ProgressiveCoverResult *progressive_result =
                 &progressive_results[output];
@@ -1731,8 +1734,6 @@ int main(int argc, char *argv[])
             PInfo[output].solution = progressive_result->solution;
             progressive_result->solution = NULL;
             total_connections += progressive_result->cardinality;
-            progressive_search_seconds +=
-                progressive_result->elapsed_seconds;
             fprintf(
                 stderr,
                 "CCUBES_PROGRESSIVE_OUTPUT output=%d status=%s cover=%d selected_horizon=%d "

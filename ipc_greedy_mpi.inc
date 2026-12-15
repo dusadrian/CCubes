@@ -1,9 +1,15 @@
 /* Included only in the experimental MPI build. Rank zero prepares each batch
  * and owns the master. Ranks construct disjoint slots of the batch. */
-#include <mpi.h>
+#include "ipc_discovery_mpi.h"
 #include "ipc_fallback_mpi.h"
 #include "ipc_rwls_mpi.h"
 #include <stdio.h>
+
+static MPI_Comm output_team;
+
+MPI_Comm ccubes_mpi_team(void) {
+    return output_team;
+}
 
 typedef struct {
     int candidates, anchors, variants, beam, inputs, on, off, on_words;
@@ -26,7 +32,7 @@ static int greedy_mpi_bytes(size_t count, size_t size) {
 
 static void greedy_mpi_bcast(const void *data, size_t count, size_t size) {
     if (count)
-        MPI_Bcast((void *)data, greedy_mpi_bytes(count, size), MPI_BYTE, 0, MPI_COMM_WORLD);
+        MPI_Bcast((void *)data, greedy_mpi_bytes(count, size), MPI_BYTE, 0, ccubes_mpi_team());
 }
 
 /* Ranks exchange the same contiguous arrays in the same sequence. The
@@ -38,8 +44,8 @@ static void greedy_mpi_results(GreedyWorkerContext *context, int split, int end,
     size_t stride = (size_t)(width); \
     int bytes = greedy_mpi_bytes(count * stride, sizeof(*(array))); \
     void *data = (array) + (size_t)split * stride; \
-    if (coordinator) MPI_Recv(data, bytes, MPI_BYTE, rank, 0, MPI_COMM_WORLD, MPI_STATUS_IGNORE); \
-    else MPI_Send(data, bytes, MPI_BYTE, 0, 0, MPI_COMM_WORLD); \
+    if (coordinator) MPI_Recv(data, bytes, MPI_BYTE, rank, 0, ccubes_mpi_team(), MPI_STATUS_IGNORE); \
+    else MPI_Send(data, bytes, MPI_BYTE, 0, 0, ccubes_mpi_team()); \
 } while (0)
     TRANSFER(context->attempted, 1);
     TRANSFER(context->valid, 1);
@@ -58,7 +64,7 @@ static int greedy_parallel_construct(
 ) {
     GreedyWorkerContext *context = data;
     int size;
-    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    MPI_Comm_size(ccubes_mpi_team(), &size);
     /* An absolute monotonic deadline is local to each host. Leave existing
      * timed calls on the coordinator. Native discovery batches are atomic. */
     if (size == 1 || end < 2 || context->deadline_nanoseconds)
@@ -109,12 +115,13 @@ void ccubes_mpi_exact_start(void) {
     greedy_mpi_bcast(&marker, 1, sizeof(marker));
 }
 
-/* Only rank zero's main thread can issue commands to the follower loop. */
+/* Only the team leader's main thread can issue commands to the follower loop. */
 static _Thread_local int discovery_ranks;
 #ifdef CCUBES_RWLS_PORTFOLIO
 extern int ccubes_portfolio_cpu_ids(int *, int);
 extern int ccubes_portfolio_bind_rank(const int *, int);
 static int portfolio_thread_limit, portfolio_capacity, portfolio_hosts, portfolio_host_leader;
+static int world_capacity, world_hosts;
 int ccubes_mpi_portfolio_host_leader(void) { return portfolio_host_leader; }
 int ccubes_mpi_portfolio_hosts(void) { return portfolio_hosts; }
 int ccubes_mpi_portfolio_threads(void) { return portfolio_thread_limit; }
@@ -210,12 +217,76 @@ void ccubes_mpi_fallback_start(void) {
 }
 #endif
 
+static void greedy_mpi_follow(int rank, int size);
+
+/* Team leaders are the first 'teams' global ranks. Followers keep their
+ * existing command loop, scoped to one output until its leader is done. */
+static void enter_output_team(int rank, int teams) {
+    MPI_Comm_split(MPI_COMM_WORLD, rank % teams, rank, &output_team);
+    int size;
+    MPI_Comm_size(output_team, &size);
+    if (rank < teams) discovery_ranks = size;
+    fprintf(stderr, "CCUBES_MPI_OUTPUT_TEAM rank=%d leader=%d ranks=%d available_threads=%d\n",
+            rank, rank % teams, size, ccubes_available_thread_count());
+#ifdef CCUBES_RWLS_PORTFOLIO
+    /* Keep the per-rank CPU sets established at startup. Count only
+     * contributors to this output when checking the reserve policy. */
+    world_capacity = portfolio_capacity;
+    world_hosts = portfolio_hosts;
+    MPI_Comm node;
+    MPI_Comm_split(output_team, portfolio_host_leader, rank, &node);
+    int local;
+    MPI_Comm_rank(node, &local);
+    MPI_Comm_free(&node);
+    int counts[2] = {local == 0, portfolio_thread_limit / 4};
+    MPI_Allreduce(MPI_IN_PLACE, counts, 2, MPI_INT, MPI_SUM, output_team);
+    portfolio_hosts = counts[0];
+    portfolio_capacity = counts[1];
+#endif
+}
+
+void ccubes_mpi_begin_outputs(int teams) {
+    GreedyMPIWork marker = {.candidates = -5, .anchors = teams};
+    greedy_mpi_bcast(&marker, 1, sizeof(marker));
+    enter_output_team(0, teams);
+}
+
+void ccubes_mpi_end_outputs(void) {
+    if (discovery_ranks > 1) {
+        GreedyMPIWork stop = {0};
+        greedy_mpi_bcast(&stop, 1, sizeof(stop));
+    }
+#ifdef CCUBES_RWLS_PORTFOLIO
+    portfolio_capacity = world_capacity;
+    portfolio_hosts = world_hosts;
+#endif
+    MPI_Comm_free(&output_team);
+    output_team = MPI_COMM_WORLD;
+    int rank;
+    MPI_Comm_rank(output_team, &rank);
+    discovery_ranks = 0;
+    if (!rank) MPI_Comm_size(output_team, &discovery_ranks);
+}
+
 static void greedy_mpi_follow(int rank, int size) {
     ProgressiveGreedyPriceWorkspace workspace = {0};
     for (;;) {
-        GreedyMPIWork job;
+        GreedyMPIWork job = {0};
         greedy_mpi_bcast(&job, 1, sizeof(job));
         if (!job.candidates) break;
+        if (job.candidates == -5) {
+            enter_output_team(rank, job.anchors);
+            if (rank < job.anchors) {
+                ccubes_mpi_receive_outputs();
+            } else {
+                int local_rank, local_size;
+                MPI_Comm_rank(output_team, &local_rank);
+                MPI_Comm_size(output_team, &local_size);
+                greedy_mpi_follow(local_rank, local_size);
+            }
+            ccubes_mpi_end_outputs();
+            continue;
+        }
 #ifdef CCUBES_RWLS_PORTFOLIO
         if (job.candidates == -4) {
             ccubes_mpi_portfolio_follow();
@@ -327,6 +398,7 @@ extern int ccubes_mpi_main(int argc, char **argv);
 int main(int argc, char **argv) {
     int provided, rank, size;
     MPI_Init_thread(&argc, &argv, MPI_THREAD_FUNNELED, &provided);
+    output_team = MPI_COMM_WORLD;
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
     MPI_Comm_size(MPI_COMM_WORLD, &size);
     greedy_mpi_require(size >= 1 && provided >= MPI_THREAD_FUNNELED);

@@ -1,5 +1,7 @@
 /* Copyright (c) 2016–2026, Adrian Dusa. See LICENSE.
    Included by progressive_rwls.c in the discovery MPI build. */
+#include "ipc_discovery_mpi.h"
+
 typedef struct {
     int rows, words, columns, families, selected_capacity, incumbent_size;
     uint64_t entries;
@@ -32,7 +34,7 @@ static void rwls_bcast(void *data, size_t bytes) {
     unsigned char *p = data;
     while (bytes) {
         int n = bytes > INT_MAX ? INT_MAX : (int)bytes;
-        MPI_Bcast(p, n, MPI_BYTE, 0, MPI_COMM_WORLD);
+        MPI_Bcast(p, n, MPI_BYTE, 0, ccubes_mpi_team());
         p += n;
         bytes -= (size_t)n;
     }
@@ -51,8 +53,8 @@ static void rwls_mpi_release(RwlsMpiTeam *team) {
 /* Only coverage is needed by recovery. Send the immutable chart once.
    Both allocation barriers return every process to the command loop on failure. */
 static bool rwls_mpi_open(RwlsMpiTeam *team, const ProgressiveNativeMaster *root) {
-    MPI_Comm_rank(MPI_COMM_WORLD, &team->rank);
-    MPI_Comm_size(MPI_COMM_WORLD, &team->ranks);
+    MPI_Comm_rank(ccubes_mpi_team(), &team->rank);
+    MPI_Comm_size(ccubes_mpi_team(), &team->ranks);
     RwlsMpiJob *j = &team->job;
     rwls_bcast(j, sizeof(*j));
     team->first = rwls_family_boundary(j->families, team->ranks, team->rank);
@@ -67,7 +69,7 @@ static bool rwls_mpi_open(RwlsMpiTeam *team, const ProgressiveNativeMaster *root
         team->incumbent = calloc((size_t)j->incumbent_size, sizeof(int));
     }
     int ready = team->reports && (!team->rank || (team->master.coverage && team->incumbent));
-    MPI_Allreduce(MPI_IN_PLACE, &ready, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, &ready, 1, MPI_INT, MPI_MIN, ccubes_mpi_team());
     if (ready) {
         rwls_bcast(team->rank ? team->master.coverage : root->coverage, words * sizeof(uint64_t));
         if (team->rank && team->first < team->end) {
@@ -77,7 +79,7 @@ static bool rwls_mpi_open(RwlsMpiTeam *team, const ProgressiveNativeMaster *root
                                       team->end, j->selected_capacity, j->incumbent_size, false);
             ready = team->workers != NULL;
         }
-        MPI_Allreduce(MPI_IN_PLACE, &ready, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE, &ready, 1, MPI_INT, MPI_MIN, ccubes_mpi_team());
     }
     if (!ready)
         rwls_mpi_release(team);
@@ -101,9 +103,9 @@ static void rwls_mpi_results(RwlsMpiTeam *team, int peer, int target) {
                                                           .improved = w->improved,
                                                           .policy = w->state.rwls_policy};
         }
-        MPI_Send(team->reports, bytes, MPI_BYTE, 0, 0, MPI_COMM_WORLD);
+        MPI_Send(team->reports, bytes, MPI_BYTE, 0, 0, ccubes_mpi_team());
     } else {
-        MPI_Recv(team->reports, bytes, MPI_BYTE, peer, 0, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+        MPI_Recv(team->reports, bytes, MPI_BYTE, peer, 0, ccubes_mpi_team(), MPI_STATUS_IGNORE);
     }
     for (int i = first; i < end; ++i) {
         FeasibilityJumpWorker *w = &team->workers[i];
@@ -117,9 +119,9 @@ static void rwls_mpi_results(RwlsMpiTeam *team, int peer, int target) {
         if (!w->improved)
             continue;
         if (sender)
-            MPI_Send(w->candidate, target, MPI_INT, 0, 0, MPI_COMM_WORLD);
+            MPI_Send(w->candidate, target, MPI_INT, 0, 0, ccubes_mpi_team());
         else {
-            MPI_Recv(w->candidate, target, MPI_INT, peer, 0, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+            MPI_Recv(w->candidate, target, MPI_INT, peer, 0, ccubes_mpi_team(), MPI_STATUS_IGNORE);
             w->improved = selection_is_cover(w->state.master, target, w->candidate);
         }
     }
@@ -157,7 +159,7 @@ static void rwls_mpi_run_round(RwlsMpiTeam *team, const RwlsMpiRound *round, int
         for (int peer = 1; peer < team->ranks && peer < team->job.families; ++peer)
             rwls_mpi_results(team, peer, round->cardinality - 1);
     int local[2] = {end > first, parallel.physical_threads_used}, total[2];
-    MPI_Reduce(local, total, 2, MPI_INT, MPI_SUM, 0, MPI_COMM_WORLD);
+    MPI_Reduce(local, total, 2, MPI_INT, MPI_SUM, 0, ccubes_mpi_team());
     if (!team->rank) {
         if (total[0] > team->peak_ranks)
             team->peak_ranks = total[0];
@@ -203,7 +205,7 @@ static void rwls_mpi_finish(RwlsMpiTeam *team) {
             if (v[k] > maxima[k])
                 maxima[k] = v[k];
     }
-    MPI_Allreduce(MPI_IN_PLACE, maxima, 5, MPI_INT64_T, MPI_MAX, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, maxima, 5, MPI_INT64_T, MPI_MAX, ccubes_mpi_team());
     unsigned char seen[4096];
     for (int offset = 0; offset < team->job.columns;) {
         int n = team->job.columns - offset;
@@ -216,7 +218,7 @@ static void rwls_mpi_finish(RwlsMpiTeam *team) {
                 seen[k] |= ever[k];
         }
         MPI_Reduce(seen, team->rank ? NULL : team->workers[0].state.ever_selected + offset, n,
-                   MPI_UNSIGNED_CHAR, MPI_BOR, 0, MPI_COMM_WORLD);
+                   MPI_UNSIGNED_CHAR, MPI_BOR, 0, ccubes_mpi_team());
         offset += n;
     }
     if (!team->rank) {

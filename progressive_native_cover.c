@@ -1832,10 +1832,13 @@ static ProgressiveCoverStatus apply_native_feasibility_jump(
         return PROGRESSIVE_COVER_OK;
     }
 #ifdef CCUBES_RWLS_PORTFOLIO
-    if (terminal) {
-        const bool reserved = sustained || (bounded_recovery && options->native_terminal_reserve_seconds > 0);
-        const double seconds = reserved ? options->native_terminal_reserve_seconds :
-            (options->native_feasibility_jump_work_budget ? 30.0 : options->native_feasibility_jump_seconds);
+    /* A work budget is shared by the ranks below. Only a requested wall
+     * budget or terminal reserve authorizes sustained portfolio search. */
+    const bool reserved = sustained ||
+        (bounded_recovery && options->native_terminal_reserve_seconds > 0);
+    if (terminal && (reserved || !options->native_feasibility_jump_work_budget)) {
+        const double seconds = reserved ? options->native_terminal_reserve_seconds
+                                        : options->native_feasibility_jump_seconds;
         uint64_t stop = native_deadline_after_seconds(now, seconds);
         if (deadline && deadline < stop) stop = deadline;
         bool ran = false;

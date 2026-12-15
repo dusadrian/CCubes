@@ -4,7 +4,7 @@
 #include "ipc_rwls_portfolio.h"
 #ifdef CCUBES_DISCOVERY_MPI
 #include "ipc_rwls_mpi.h"
-#include <mpi.h>
+#include "ipc_discovery_mpi.h"
 #endif
 
 static int portfolio_ranks(void) {
@@ -17,7 +17,7 @@ static int portfolio_ranks(void) {
 static uint64_t portfolio_sum(uint64_t n, int ranks) {
 #ifdef CCUBES_DISCOVERY_MPI
     if (ranks > 1)
-        MPI_Allreduce(MPI_IN_PLACE, &n, 1, MPI_UINT64_T, MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE, &n, 1, MPI_UINT64_T, MPI_SUM, ccubes_mpi_team());
 #endif
     return n;
 }
@@ -26,7 +26,7 @@ static void portfolio_broadcast(void *data, size_t bytes, int ranks) {
     unsigned char *p = data;
     while (ranks > 1 && bytes) {
         int chunk = bytes > INT_MAX ? INT_MAX : (int)bytes;
-        MPI_Bcast(p, chunk, MPI_BYTE, 0, MPI_COMM_WORLD);
+        MPI_Bcast(p, chunk, MPI_BYTE, 0, ccubes_mpi_team());
         p += chunk;
         bytes -= (size_t)chunk;
     }
@@ -35,7 +35,7 @@ static void portfolio_broadcast(void *data, size_t bytes, int ranks) {
 static int64_t portfolio_min(int64_t n, int ranks) {
 #ifdef CCUBES_DISCOVERY_MPI
     if (ranks > 1)
-        MPI_Allreduce(MPI_IN_PLACE, &n, 1, MPI_INT64_T, MPI_MIN, MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE, &n, 1, MPI_INT64_T, MPI_MIN, ccubes_mpi_team());
 #endif
     return n;
 }
@@ -57,7 +57,7 @@ static PortfolioWinner run_portfolio_ranks(RwlsPortfolioJob job, const uint64_t 
     int rank = 0, first = 0;
 #ifdef CCUBES_DISCOVERY_MPI
     if (ranks > 1)
-        MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+        MPI_Comm_rank(ccubes_mpi_team(), &rank);
 #endif
     portfolio_broadcast(&job, sizeof(job), ranks);
     portfolio_broadcast(&requests, sizeof(requests), ranks);
@@ -83,7 +83,7 @@ static PortfolioWinner run_portfolio_ranks(RwlsPortfolioJob job, const uint64_t 
 #endif
 #ifdef CCUBES_DISCOVERY_MPI
     if (ranks > 1) {
-        MPI_Exscan(&local, &first, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+        MPI_Exscan(&local, &first, 1, MPI_INT, MPI_SUM, ccubes_mpi_team());
         if (!rank)
             first = 0;
     }
@@ -210,9 +210,9 @@ static PortfolioWinner run_portfolio_ranks(RwlsPortfolioJob job, const uint64_t 
                 while (bytes) {
                     int n = bytes > INT_MAX ? INT_MAX : (int)bytes;
                     if (rank)
-                        MPI_Send(data, n, MPI_BYTE, 0, 0, MPI_COMM_WORLD);
+                        MPI_Send(data, n, MPI_BYTE, 0, 0, ccubes_mpi_team());
                     else
-                        MPI_Recv(data, n, MPI_BYTE, peer, 0, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+                        MPI_Recv(data, n, MPI_BYTE, peer, 0, ccubes_mpi_team(), MPI_STATUS_IGNORE);
                     bytes -= n;
                     data += n;
                 }
@@ -234,7 +234,7 @@ done:
 #ifdef CCUBES_DISCOVERY_MPI
 void ccubes_mpi_portfolio_follow(void) {
     int ranks;
-    MPI_Comm_size(MPI_COMM_WORLD, &ranks);
+    MPI_Comm_size(ccubes_mpi_team(), &ranks);
     (void)run_portfolio_ranks((RwlsPortfolioJob){0}, NULL, NULL, NULL, NULL, NULL, ranks, 0, 0, 0);
 }
 #endif

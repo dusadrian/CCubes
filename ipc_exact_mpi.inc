@@ -1,4 +1,4 @@
-#include <mpi.h>
+#include "ipc_discovery_mpi.h"
 #include <stdio.h>
 
 extern void ccubes_mpi_exact_start(void);
@@ -27,7 +27,7 @@ static void *exact_mpi_allocate(size_t n, size_t width) {
 }
 
 static void exact_mpi_bcast(void *data, size_t n, size_t width) {
-    MPI_Bcast(data, exact_mpi_bytes(n, width), MPI_BYTE, 0, MPI_COMM_WORLD);
+    MPI_Bcast(data, exact_mpi_bytes(n, width), MPI_BYTE, 0, ccubes_mpi_team());
 }
 
 static void exact_mpi_chart(const PIstorage *pi, const double *weights) {
@@ -57,8 +57,8 @@ static void exact_mpi_batch_free(WeightedMMCSPriceBatch *batch) {
 
 static void exact_mpi_transfer(void *data, size_t n, size_t width, int rank) {
     const int bytes = exact_mpi_bytes(n, width);
-    if (rank) MPI_Recv(data, bytes, MPI_BYTE, rank, 0, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
-    else MPI_Send(data, bytes, MPI_BYTE, 0, 0, MPI_COMM_WORLD);
+    if (rank) MPI_Recv(data, bytes, MPI_BYTE, rank, 0, ccubes_mpi_team(), MPI_STATUS_IGNORE);
+    else MPI_Send(data, bytes, MPI_BYTE, 0, 0, ccubes_mpi_team());
 }
 
 static void exact_mpi_batch_transfer(
@@ -97,8 +97,8 @@ static ExactMPIResult exact_mpi_shard(
 
 void ccubes_mpi_exact_follow(void) {
     int rank, ranks;
-    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-    MPI_Comm_size(MPI_COMM_WORLD, &ranks);
+    MPI_Comm_rank(ccubes_mpi_team(), &rank);
+    MPI_Comm_size(ccubes_mpi_team(), &ranks);
     ExactMPIJob job;
     exact_mpi_bcast(&job, 1, sizeof(job));
     PIstorage pi = {.inputs = job.inputs, .outputs = 1, .cov_bits = 64,
@@ -113,7 +113,7 @@ void ccubes_mpi_exact_follow(void) {
      * time. The barrier makes translation conservative even with transport
      * delay; receipt of the duration must not restart the time slice. */
     const uint64_t deadline_origin = monotonic_nanoseconds();
-    MPI_Barrier(MPI_COMM_WORLD);
+    MPI_Barrier(ccubes_mpi_team());
     uint64_t remaining;
     exact_mpi_bcast(&remaining, 1, sizeof(remaining));
     job.options.deadline_nanoseconds = remaining == UINT64_MAX ? 0
@@ -149,7 +149,7 @@ WeightedMMCSPriceStatus ccubes_mpi_exact_price(
     const WeightedMMCSPriceOptions *options, WeightedMMCSPriceResult *result
 ) {
     int ranks;
-    MPI_Comm_size(MPI_COMM_WORLD, &ranks);
+    MPI_Comm_size(ccubes_mpi_team(), &ranks);
     const double started = MPI_Wtime();
     WeightedMMCSPriceStatus status;
     if (ranks == 1 || options->anchor_limit) {
@@ -164,7 +164,7 @@ WeightedMMCSPriceStatus ccubes_mpi_exact_price(
     job.options.deadline_nanoseconds = 0; /* Monotonic stamps are host-local. */
     exact_mpi_bcast(&job, 1, sizeof(job));
     exact_mpi_chart(pi, weights);
-    MPI_Barrier(MPI_COMM_WORLD);
+    MPI_Barrier(ccubes_mpi_team());
     const uint64_t now = monotonic_nanoseconds();
     uint64_t remaining = !options->deadline_nanoseconds ? UINT64_MAX
         : options->deadline_nanoseconds > now ? options->deadline_nanoseconds - now : 0;

@@ -974,6 +974,14 @@ ProgressiveCoverStatus progressive_cover_run(
     );
 }
 
+static void log_output_start(int index, int count) {
+    fprintf(stderr, "CCUBES_PROGRESSIVE_OUTPUT_START output=%d outputs=%d\n", index + 1, count);
+}
+
+#ifdef CCUBES_DISCOVERY_MPI
+#include "ipc_output_tasks.h"
+#endif
+
 ProgressiveCoverStatus progressive_cover_run_multi(
     const PIstorage *outputs,
     int ninputs,
@@ -996,19 +1004,23 @@ ProgressiveCoverStatus progressive_cover_run_multi(
         (size_t)noutputs * sizeof(ProgressiveCoverResult)
     );
     ProgressiveCoverStatus overall_status = PROGRESSIVE_COVER_OK;
+    ProgressiveCoverStatus *scheduled = NULL;
+#ifdef CCUBES_DISCOVERY_MPI
+    scheduled = schedule_outputs(outputs, ninputs, noutputs, options, results);
+#endif
     for (int output = 0; output < noutputs; ++output) {
-        fprintf(
-            stderr,
-            "CCUBES_PROGRESSIVE_OUTPUT_START output=%d outputs=%d\n",
-            output + 1,
-            noutputs
-        );
-        ProgressiveCoverStatus status = progressive_cover_run_with_options(
-            &outputs[output],
-            ninputs,
-            options,
-            &results[output]
-        );
+        ProgressiveCoverStatus status;
+#ifdef CCUBES_DISCOVERY_MPI
+        if (scheduled && output_has_work(&outputs[output])) {
+            status = scheduled[output];
+        } else
+#endif
+        {
+            log_output_start(output, noutputs);
+            status = progressive_cover_run_with_options(
+                &outputs[output], ninputs, options, &results[output]
+            );
+        }
         if (options->profile_pricing) {
             const WeightedMMCSPriceTelemetry *profile =
                 &results[output].pricing_telemetry;
@@ -1114,7 +1126,8 @@ ProgressiveCoverStatus progressive_cover_run_multi(
                     results[output].oracle_search_nodes,
                 results[output].elapsed_seconds
             );
-            for (int done = 0; done <= output; ++done) {
+            free(scheduled);
+            for (int done = 0; done < noutputs; ++done) {
                 progressive_cover_result_destroy(&results[done]);
             }
             return status;
@@ -1139,6 +1152,7 @@ ProgressiveCoverStatus progressive_cover_run_multi(
             results[output].elapsed_seconds
         );
     }
+    free(scheduled);
     return overall_status;
 }
 

@@ -1,6 +1,8 @@
 /* Copyright (c) 2016–2026, Adrian Dusa. See LICENSE.
    Included in lagrangian.c in the pthread-enabled discovery MPI build. */
 
+#include "ipc_discovery_mpi.h"
+
 typedef struct {
     int rows, cols, target, forced_len, threads;
     int has_scores, has_weights, has_proof;
@@ -27,7 +29,7 @@ static void fallback_bcast(void *data, size_t bytes, int root) {
     unsigned char *p = data;
     while (bytes) {
         int count = bytes > INT_MAX ? INT_MAX : (int)bytes;
-        MPI_Bcast(p, count, MPI_BYTE, root, MPI_COMM_WORLD);
+        MPI_Bcast(p, count, MPI_BYTE, root, ccubes_mpi_team());
         p += count;
         bytes -= count;
     }
@@ -87,7 +89,7 @@ static void fallback_schedule(FallbackRank *r, long *status) {
             state[1] = 1;
         if (s->finished) state[2] = atomic_exchange(&s->credits, 0);
         pthread_mutex_unlock(&s->mutex);
-        MPI_Allgather(state, 3, MPI_LONG, status, 3, MPI_LONG, MPI_COMM_WORLD);
+        MPI_Allgather(state, 3, MPI_LONG, status, 3, MPI_LONG, ccubes_mpi_team());
         int ordinal = 0, pending = 0;
         bool stop = false;
         for (int i = 0; i < s->ranks; ++i) {
@@ -101,7 +103,7 @@ static void fallback_schedule(FallbackRank *r, long *status) {
         }
         if (r->job.adaptive && pending && !stop && !available) {
             long bonus = s->rank == 0 ? ipc_fallback_bonus(r->budget, lagr_monotonic_nanoseconds()) : 0;
-            MPI_Bcast(&bonus, 1, MPI_LONG, 0, MPI_COMM_WORLD);
+            MPI_Bcast(&bonus, 1, MPI_LONG, 0, ccubes_mpi_team());
             available = bonus;
         }
         stop |= !pending || !available;
@@ -133,8 +135,8 @@ static void fallback_schedule(FallbackRank *r, long *status) {
 static void fallback_collective(FallbackRank *r, int **root_rows) {
     FallbackJob *j = &r->job;
     FallbackShare *s = &r->share;
-    MPI_Comm_rank(MPI_COMM_WORLD, &s->rank);
-    MPI_Comm_size(MPI_COMM_WORLD, &s->ranks);
+    MPI_Comm_rank(ccubes_mpi_team(), &s->rank);
+    MPI_Comm_size(ccubes_mpi_team(), &s->ranks);
     bool follower = s->rank != 0;
     fallback_bcast(j, sizeof(*j), 0);
     size_t n = j->entries;
@@ -161,7 +163,7 @@ static void fallback_collective(FallbackRank *r, int **root_rows) {
         (!j->forced_len || r->forced) && r->solution && forward && reverse && status &&
         (!j->has_proof || (r->proof.cost && r->proof.row_weight)) &&
         (!j->has_scores || r->scores) && (!j->has_weights || r->weights);
-    MPI_Allreduce(MPI_IN_PLACE, &ready, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, &ready, 1, MPI_INT, MPI_MIN, ccubes_mpi_team());
     if (!ready) {
         r->aborted = 1;
         goto cleanup;
@@ -199,7 +201,7 @@ static void fallback_collective(FallbackRank *r, int **root_rows) {
     /* Relative deadlines only: monotonic clocks on different hosts do not
        share an epoch. Charge setup/communication to the caller's deadline. */
     uint64_t origin = lagr_monotonic_nanoseconds(), remaining = UINT64_MAX;
-    MPI_Barrier(MPI_COMM_WORLD);
+    MPI_Barrier(ccubes_mpi_team());
     if (!follower && r->deadline) {
         uint64_t now = lagr_monotonic_nanoseconds();
         remaining = r->deadline > now ? r->deadline - now : 0;
@@ -213,7 +215,7 @@ static void fallback_collective(FallbackRank *r, int **root_rows) {
     bool cond_ok = mutex_ok && pthread_cond_init(&s->changed, NULL) == 0;
     bool launched = cond_ok && pthread_create(&worker, NULL, fallback_search_rank, r) == 0;
     ready = launched;
-    MPI_Allreduce(MPI_IN_PLACE, &ready, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, &ready, 1, MPI_INT, MPI_MIN, ccubes_mpi_team());
     if (ready) fallback_schedule(r, status);
     if (launched) {
         pthread_mutex_lock(&s->mutex);
@@ -227,12 +229,12 @@ static void fallback_collective(FallbackRank *r, int **root_rows) {
     if (mutex_ok) pthread_mutex_destroy(&s->mutex);
 
     int best[2] = {r->found ? r->terms : INT_MAX, s->rank};
-    MPI_Allreduce(MPI_IN_PLACE, best, 1, MPI_2INT, MPI_MINLOC, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, best, 1, MPI_2INT, MPI_MINLOC, ccubes_mpi_team());
     r->activity[0] = r->visited > 0;
     r->activity[1] = s->active_workers;
-    MPI_Allreduce(MPI_IN_PLACE, r->activity, 2, MPI_LONG, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(MPI_IN_PLACE, &r->visited, 1, MPI_LONG, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(MPI_IN_PLACE, &r->aborted, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, r->activity, 2, MPI_LONG, MPI_SUM, ccubes_mpi_team());
+    MPI_Allreduce(MPI_IN_PLACE, &r->visited, 1, MPI_LONG, MPI_SUM, ccubes_mpi_team());
+    MPI_Allreduce(MPI_IN_PLACE, &r->aborted, 1, MPI_INT, MPI_MAX, ccubes_mpi_team());
     r->found = best[0] != INT_MAX;
     if (r->found) {
         r->winner = best[1];
