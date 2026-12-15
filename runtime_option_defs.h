@@ -17,5 +17,5 @@ PUBLIC_OPTION(PROGRESSIVE_MEMORY_MB, "memory-mb", INTEGER, 1, INT_MAX, NULL, "IP
 PUBLIC_OPTION(PROGRESSIVE_NATIVE_EFFORT, "ipc-effort", INTEGER, 0, 2, NULL, "Native IPC effort: 0, 1, or 2")
 PUBLIC_OPTION(PROGRESSIVE_FALLBACK_NODES, "ipc-fallback-nodes", AUTO_INTEGER, 1, INT_MAX, NULL, "Shared native IPC bounded-finish node cap. Use auto (default) to scale with measured fallback throughput, or a positive integer for a fixed cap")
 PUBLIC_OPTION(PROGRESSIVE_PROFILE, "profile-pricing", INTEGER, 0, 1, NULL, "IPC pricing telemetry: 0 or 1")
-PUBLIC_OPTION(PROGRESSIVE_COLUMN_POOL_IN, "pool-input", PATH, 0, 0, NULL, "Load a validated single-output IPC pool")
-PUBLIC_OPTION(PROGRESSIVE_COLUMN_POOL_OUT, "pool-output", PATH, 0, 0, NULL, "Save the validated single-output IPC pool")
+PUBLIC_OPTION(PROGRESSIVE_COLUMN_POOL_IN, "load-pool", PATH, 0, 0, NULL, "Load a validated single-output IPC pool")
+PUBLIC_OPTION(PROGRESSIVE_COLUMN_POOL_OUT, "save-pool", PATH, 0, 0, NULL, "Save the validated single-output IPC pool")

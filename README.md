@@ -157,8 +157,8 @@ Arguments with values accept either `--name VALUE` or `--name=VALUE`. A dash in 
 | `--ipc-no-repair` | — | Disable native IPC repair and repair-weighted pricing. Fast IPC defaults to this setting. |
 | `--ipc-fast` | — | Select fast IPC. Recovery stops at the verified lower bound for the current pool and ends an ordinary retry loop after one round that fails to reduce the best number of uncovered rows. Native IPC automatically polishes literals with early stopping. Exact pricing defaults to off. No per-output time target is required. |
 | `--route` | `auto`, `ordinary`, `ipc` | Select the minimization pipeline; default `ordinary`. The legacy value `e0` means `ordinary`. |
-| `--pool-input` | File path | Load a validated single-output IPC pool and continue normal minimization. |
-| `--pool-output` | File path | Save the validated single-output IPC pool. |
+| `--load-pool` | File path | Load a validated single-output IPC pool and continue normal minimization. |
+| `--save-pool` | File path | Save the validated single-output IPC pool. |
 | `--global-bound-time-limit` | Nonnegative seconds | Optional IPC global-bound budget; `0` disables. |
 | `--ipc-master` | `native` | Select the native IPC restricted master (default). |
 | `--memory-mb` | Positive integer | IPC process memory envelope in MiB. |
@@ -306,7 +306,7 @@ Exact pricing adds validated candidates to the native cover pool. When a full-ta
 
 For example, `--route ipc --ipc-time-target 60 --ipc-terminal-reserve 15` gives the main IPC search a 45-second target and reserves up to 15 seconds for local search over the retained columns. The reserve can finish early after the patience interval or when the retained pool already has a proven minimum cover. The patience check runs between search rounds.
 
-Use `--pool-output` to retain a single-output IPC pool and `--pool-input` to validate and continue minimization from a compatible pool. These files have a different format from ordinary checkpoints. Restricted-master bounds and proofs apply to the retained pool. A global bound requires separate verification against the full pricing domain.
+Use `--save-pool` to retain a single-output IPC pool and `--load-pool` to validate and continue minimization from a compatible pool. These files have a different format from ordinary checkpoints. Restricted-master bounds and proofs apply to the retained pool. A global bound requires separate verification against the full pricing domain.
 
 ### Run logs
 
