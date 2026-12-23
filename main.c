@@ -16,6 +16,7 @@
 #include <math.h>
 #include "main.h"
 #include "cli.h"
+#include "lut_network.h"
 #include "runtime_options.h"
 #include "certified_stop.h"
 #include "systematic_certify.h"
@@ -50,7 +51,7 @@ static int ordinary_initial_pi_capacity(
     const PIstorage *outputs,
     int noutputs,
     int implicant_words,
-    uint64_t *estimated_bytes,
+    uint64_t *slot_bytes,
     int *active_outputs,
     int *constant_zero_outputs,
     int *constant_one_outputs
@@ -90,11 +91,7 @@ static int ordinary_initial_pi_capacity(
     if (capacity > CCUBES_INITIAL_PI_CAPACITY_MAX) {
         capacity = CCUBES_INITIAL_PI_CAPACITY_MAX;
     }
-    if (estimated_bytes) {
-        *estimated_bytes = bytes_per_slot == UINT64_MAX
-            ? UINT64_MAX
-            : bytes_per_slot * capacity;
-    }
+    *slot_bytes = bytes_per_slot;
     if (active_outputs) *active_outputs = active;
     if (constant_zero_outputs) *constant_zero_outputs = constant_zero;
     if (constant_one_outputs) *constant_one_outputs = constant_one;
@@ -840,6 +837,16 @@ int main(int argc, char *argv[])
     int parse_result = cli_parse(argc, argv, &options, stderr);
     if (parse_result > 0) { cli_help(stdout); return 0; }
     if (parse_result < 0) return 1;
+    if (options.lut) {
+#ifdef CCUBES_SYSTEMATIC_MPI
+        fprintf(stderr, "LUT synthesis requires the regular or discovery MPI build.\n");
+        return 1;
+#else
+        ccubes_set_thread_count(options.threads);
+        return ccubes_lut_network(options.source, options.destination, options.lut_size,
+                                  options.lut_resume, options.lut_replay);
+#endif
+    }
 
     const char *ipc_time_target = ccubes_option(OPTION_PROGRESSIVE_TIME_LIMIT_SECONDS);
     const char *ipc_terminal_reserve = ccubes_option(OPTION_PROGRESSIVE_TERMINAL_RESERVE_SECONDS);
@@ -894,6 +901,7 @@ int main(int argc, char *argv[])
     struct timespec start, end, startk, endk, startg, endg, startpi, endpi;
     double execution_time;
     clock_gettime(CLOCK_MONOTONIC, &start);
+    const uint64_t wall_start_ns = ccubes_monotonic_nanoseconds();
 
     // defaults
     int search_level = 1;
@@ -1156,6 +1164,14 @@ int main(int argc, char *argv[])
         }
 
         (void)chk_MAX_LEVELS;
+        if (options.single_output && (chk_WEIGHT_PIC == 2 || chk_POOL_MAX > 1)) {
+            fprintf(stderr, "Cannot resume a sharing checkpoint with --single-output.\n");
+            free(nofvalues);
+            free(chk_stop_counter);
+            cleanup(PInfo, NULL);
+            debug_close();
+            return 1;
+        }
         WEIGHT_PIC = chk_WEIGHT_PIC;
         SCP_TYPE = chk_SCP_TYPE;
         POOL_MAX = chk_POOL_MAX;
@@ -1389,6 +1405,45 @@ int main(int argc, char *argv[])
             cleanup(PInfo, NULL);
             return 1;
         }
+        value = ccubes_option(OPTION_PROGRESSIVE_WALL_TIME);
+        const double wall_seconds = value ? strtod(value, NULL) : 0;
+        const char *portfolio = ccubes_option(OPTION_PROGRESSIVE_PORTFOLIO);
+        const char *resume_joint = ccubes_option(OPTION_PROGRESSIVE_RESUME);
+        const char *archive_rounds = ccubes_option(OPTION_PROGRESSIVE_CHECKPOINT_ROUNDS);
+        const char *stall_rounds = ccubes_option(OPTION_PROGRESSIVE_STALL_ROUNDS);
+        const char *seed_seconds = ccubes_option(OPTION_PROGRESSIVE_SEED_SECONDS);
+        const bool joint_mode = binary_points_supported && noutputs > 1 &&
+            ninputs <= 1024 && noutputs <= 1024 && !options.single_output &&
+            !options.ipc_fast;
+        if (((resume_joint || archive_rounds || stall_rounds || seed_seconds || portfolio) && !joint_mode) ||
+            (seed_seconds && (!wall_seconds || resume_joint)) ||
+            (resume_joint && (progressive_time_limit_seconds || progressive_global_bound_seconds ||
+                              ccubes_option(OPTION_PROGRESSIVE_EXACT_PRICING)))) {
+            fprintf(stderr, "Joint checkpoint and stall options require native multi-output IPC points. "
+                    "--ipc-seed-seconds requires a fresh --ipc-wall-time run. "
+                    "Resume cannot run scalar pricing or bounds.\n");
+            free(nofvalues);
+            free(chk_stop_counter);
+            cleanup(PInfo, NULL);
+            return 1;
+        }
+        if (wall_seconds > 0) {
+            if (!binary_points_supported || noutputs < 2 || options.single_output ||
+                progressive_time_limit_seconds > 0 ||
+                progressive_global_bound_seconds > 0 ||
+                (ccubes_option(OPTION_PROGRESSIVE_EXACT_PRICING) &&
+                 atoi(ccubes_option(OPTION_PROGRESSIVE_EXACT_PRICING)))) {
+                fprintf(stderr, "Error: --ipc-wall-time requires native multi-output binary points "
+                        "without separate time targets, global bounds or dedicated exact pricing.\n");
+                free(nofvalues);
+                free(chk_stop_counter);
+                cleanup(PInfo, NULL);
+                return 1;
+            }
+            progressive_native_feasibility_jump_work_budget = false;
+            progressive_greedy_multi_start = 0;
+        }
+
         const int requested_threads_raw = THREADS_FORCED ? THREADS : 0;
         int available_threads = ccubes_default_thread_count();
         if (THREADS_FORCED) {
@@ -1432,6 +1487,22 @@ int main(int argc, char *argv[])
             progressive_stable_horizons
         );
         progressive_options.requested_threads = THREADS;
+        if (joint_mode) {
+            progressive_options.joint_progress = true;
+            progressive_options.joint_portfolio = portfolio && atoi(portfolio);
+            progressive_options.joint_stall_rounds = stall_rounds ? atoi(stall_rounds) : 3;
+            progressive_options.joint_checkpoint_rounds = archive_rounds ? atoi(archive_rounds) : 0;
+            progressive_options.joint_resume = resume_joint;
+            progressive_options.joint_destination = DST_FILE;
+            progressive_options.joint_source = SRC_FILE;
+            progressive_options.joint_seed_seconds = seed_seconds ? strtod(seed_seconds, NULL) : 0;
+        }
+        if (wall_seconds > 0) {
+            /* Leave a short margin for checking and serializing the winner. */
+            double reserve = wall_seconds < 100 ? wall_seconds * 0.04 : 4.0;
+            progressive_options.wall_deadline_ns =
+                wall_start_ns + (uint64_t)((wall_seconds - reserve) * 1e9);
+        }
         progressive_options.stop_on_stalled_recovery = options.ipc_fast;
         if (progressive_memory_mb > 0) {
             progressive_options.memory_budget_bytes =
@@ -1473,7 +1544,7 @@ int main(int argc, char *argv[])
             ccubes_option(OPTION_PROGRESSIVE_EXACT_PRICING);
         if (ipc_exact_pricing) {
             progressive_options.native_exact_pricing = atoi(ipc_exact_pricing) == 1;
-        } else if (options.ipc_fast) {
+        } else if (options.ipc_fast || wall_seconds > 0) {
             progressive_options.native_exact_pricing = false;
         }
 
@@ -1554,10 +1625,10 @@ int main(int argc, char *argv[])
             (
                     progressive_options.greedy_max_support > 0
                         ? "Notice: using IPC width-bounded greedy pricing; "
-                          "nonconstant outputs are minimized independently and "
+                          "scalar pricing runs independently per output and "
                           "pricing closure is unknown.\n"
                         : "Notice: using IPC greedy pricing; "
-                          "nonconstant outputs are minimized independently and "
+                          "scalar pricing runs independently per output and "
                           "pricing closure is unknown.\n"
                 )
         );
@@ -1659,7 +1730,7 @@ int main(int argc, char *argv[])
                 run_log_path
                 ? run_log_path
                 : "none",
-                noutputs == 1 ? "atomic-per-incumbent" : "final-only"
+                noutputs == 1 ? "atomic-per-incumbent" : joint_mode ? "joint-checkpoint" : "final-only"
             );
 
         ProgressiveCoverResult *progressive_results =
@@ -1679,16 +1750,16 @@ int main(int argc, char *argv[])
         uint64_t staging = progressive_options.memory_budget_bytes / 4;
         if (staging > PROGRESSIVE_LITERAL_COVER_BYTES) staging = PROGRESSIVE_LITERAL_COVER_BYTES;
         progressive_options.deferred_literal_bytes = staging / noutputs;
-        if (noutputs > 1 && heuristic_pattern_supported) {
+        if (!options.single_output && noutputs > 1 && heuristic_pattern_supported) {
             uint64_t candidate_bytes = progressive_options.memory_budget_bytes / 16;
             if (candidate_bytes > PROGRESSIVE_LITERAL_COVER_BYTES)
                 candidate_bytes = PROGRESSIVE_LITERAL_COVER_BYTES;
             progressive_options.joint_candidate_bytes = (size_t)(candidate_bytes / noutputs);
         }
-        progressive_options.large_exchanges = noutputs == 1 && binary_points_supported;
+        progressive_options.large_exchanges = (noutputs == 1 || options.single_output) && binary_points_supported;
         if (!progressive_options.deferred_literal_bytes) progressive_options.deferred_literal_bytes = 1;
         const uint64_t search_started = ccubes_monotonic_nanoseconds();
-        ProgressiveCoverStatus progressive_status =
+        ProgressiveCoverStatus progressive_status = resume_joint ? PROGRESSIVE_COVER_OK :
             progressive_cover_run_multi(
             PInfo,
             ninputs,
@@ -1727,7 +1798,7 @@ int main(int argc, char *argv[])
         /* Output searches can overlap. Count their elapsed interval once. */
         double progressive_search_seconds =
             (ccubes_monotonic_nanoseconds() - search_started) / 1e9;
-        for (int output = 0; output < noutputs; ++output) {
+        for (int output = 0; !resume_joint && output < noutputs; ++output) {
             ProgressiveCoverResult *progressive_result =
                 &progressive_results[output];
             PInfo[output].solmin = progressive_result->cardinality;
@@ -2095,13 +2166,30 @@ int main(int argc, char *argv[])
         }
         if (heuristic_pattern_supported && (noutputs > 1 || (binary_points_supported && total_connections > 1))) {
             uint64_t joint_start = ccubes_monotonic_nanoseconds();
-            progressive_finish_outputs(PInfo, ninputs, noutputs, binary_points_supported,
-                                       &progressive_options, progressive_results);
+            if (options.single_output) {
+                for (int o = 0; binary_points_supported && o < noutputs; ++o)
+                    if (PInfo[o].solmin > 1)
+                        progressive_finish_outputs(PInfo + o, ninputs, 1, true,
+                                                   &progressive_options, progressive_results + o);
+            } else {
+                if (!progressive_finish_outputs(PInfo, ninputs, noutputs, binary_points_supported,
+                                                &progressive_options, progressive_results)) {
+                    fprintf(stderr, "Error: joint checkpoint operation failed.\n");
+                    for (int o = 0; o < noutputs; ++o)
+                        progressive_cover_result_destroy(&progressive_results[o]);
+                    free(progressive_results);
+                    free(nofvalues);
+                    free(chk_stop_counter);
+                    cleanup(PInfo, NULL);
+                    debug_close();
+                    return 1;
+                }
+            }
             progressive_search_seconds += (ccubes_monotonic_nanoseconds() - joint_start) / 1e9;
             total_connections = 0;
             for (int o = 0; o < noutputs; ++o) total_connections += PInfo[o].solmin;
         }
-        write_pla_file(DST_FILE, PInfo);
+        write_pla_file(DST_FILE, PInfo, options.single_output);
         for (int o = 0; o < noutputs; ++o) {
             const ProgressiveCoverResult *result = &progressive_results[o];
             const bool global_minimum =
@@ -2250,7 +2338,7 @@ int main(int argc, char *argv[])
         PInfo[o].cov_bits = COV_BITS_PER_WORD;
     }
 
-    uint64_t initial_pi_bytes = 0;
+    uint64_t pi_slot_bytes = 0;
     int active_output_count = 0;
     int constant_zero_count = 0;
     int constant_one_count = 0;
@@ -2258,12 +2346,25 @@ int main(int argc, char *argv[])
         PInfo,
         noutputs,
         implicant_words,
-        &initial_pi_bytes,
+        &pi_slot_bytes,
         &active_output_count,
         &constant_zero_count,
         &constant_one_count
     );
-    const int increase = CCUBES_PI_CAPACITY_GROWTH;
+    const uint64_t initial_pi_bytes = pi_slot_bytes > UINT64_MAX / initial_pi_capacity
+        ? UINT64_MAX : pi_slot_bytes * initial_pi_capacity;
+    int increase = CCUBES_PI_CAPACITY_GROWTH;
+#ifdef CCUBES_SYSTEMATIC_MPI
+    if (systematic_ranks > 1) {
+        const uint64_t budget = systematic_growth_budget();
+        increase = projection_chart_growth(pi_slot_bytes, budget);
+        DBG_INFO_BLOCK {
+            fprintf(debug_out, "CCUBES_PI_GROWTH rank=%d slot_bytes=%llu "
+                    "increment_budget_bytes=%llu growth=%d\n", systematic_rank,
+                    (unsigned long long)pi_slot_bytes, (unsigned long long)budget, increase);
+        }
+    }
+#endif
     fprintf(
         stderr,
         "CCUBES_PI_CAPACITY initial=%d growth=%d "
@@ -4225,10 +4326,15 @@ int main(int argc, char *argv[])
         const bool preserve_counts = CERTIFIED_MODE || CERTIFY_SYSTEMATIC ||
                                      options.systematic_sat_overlap > 0.0;
         uint64_t finish_start = ccubes_monotonic_nanoseconds();
-        ordinary_binary_finish(PInfo, ninputs, noutputs, THREADS, preserve_counts);
+        if (options.single_output) {
+            for (int o = 0; o < noutputs; ++o)
+                ordinary_binary_finish(PInfo + o, ninputs, 1, THREADS, preserve_counts);
+        } else {
+            ordinary_binary_finish(PInfo, ninputs, noutputs, THREADS, preserve_counts);
+        }
         scp_time += (ccubes_monotonic_nanoseconds() - finish_start) / 1e9;
     }
-    write_pla_file(DST_FILE, PInfo);
+    write_pla_file(DST_FILE, PInfo, options.single_output);
     for (int o = 0; o < noutputs; ++o) {
         const bool global_minimum = CERTIFIED_MODE || CERTIFY_SYSTEMATIC ||
 #ifdef CCUBES_SYSTEMATIC_MPI

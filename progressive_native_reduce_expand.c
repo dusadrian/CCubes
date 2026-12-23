@@ -305,6 +305,8 @@ static void construct_reduce_expand_cube(
         const int ones = private_ones(prepared, scratch->private_bits, input);
         scratch->reduced[input] = ones == private_count
             ? 2 : (ones == 0 ? 1 : 0);
+        if (prepared->polarity && scratch->reduced[input] != prepared->polarity[input])
+            scratch->reduced[input] = 0;
         if (scratch->current[input] != 0 &&
             scratch->reduced[input] != scratch->current[input]) {
             result->status = PROGRESSIVE_NATIVE_MASTER_INVALID;

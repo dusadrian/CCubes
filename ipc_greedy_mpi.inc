@@ -15,6 +15,7 @@ typedef struct {
     int candidates, anchors, variants, beam, inputs, on, off, on_words;
     int off_words, support, threads, cleanup;
     double weight, threshold, tolerance;
+    int restricted;
 } GreedyMPIWork;
 
 static void greedy_mpi_require(bool ok) {
@@ -37,6 +38,68 @@ static void greedy_mpi_bcast(const void *data, size_t count, size_t size) {
 
 /* Ranks exchange the same contiguous arrays in the same sequence. The
  * coordinator's original compaction/fold retains global slot order. */
+/* Mark the boundaries of one LUT seed on the existing follower loop.
+ * Count completed candidate slots separately from configured capacity. */
+enum { LUT_BEGIN = -6, LUT_END = -7 };
+static struct {
+    int active, sequence, peak;
+    unsigned long long batches, slots, recovery;
+} lut_mpi_stats;
+
+static void lut_boundary(int command, int threads) {
+    int rank, size;
+    MPI_Comm_rank(output_team, &rank);
+    MPI_Comm_size(output_team, &size);
+    greedy_mpi_require(output_team == MPI_COMM_WORLD);
+    if (command == LUT_BEGIN) {
+        greedy_mpi_require(!lut_mpi_stats.active);
+        ccubes_set_thread_count(threads);
+        int available = ccubes_thread_count(), minimum;
+        MPI_Allreduce(&available, &minimum, 1, MPI_INT, MPI_MIN, output_team);
+        if (minimum != threads && rank == 0)
+            fprintf(stderr, "LUT MPI requested %d threads per rank, minimum capacity %d\n",
+                    threads, minimum);
+        greedy_mpi_require(minimum == threads);
+        lut_mpi_stats.active = 1;
+        lut_mpi_stats.peak = 0;
+        lut_mpi_stats.sequence++;
+        lut_mpi_stats.batches = lut_mpi_stats.slots = lut_mpi_stats.recovery = 0;
+        if (rank == 0)
+            fprintf(stderr, "LUT_MPI_BEGIN seed=%d ranks=%d threads=%d outputs=1\n",
+                    lut_mpi_stats.sequence, size, minimum);
+    } else {
+        greedy_mpi_require(lut_mpi_stats.active);
+        fprintf(stderr, "LUT_MPI_WORK seed=%d rank=%d batches=%llu slots=%llu recovery_calls=%llu peak_pricing_threads=%d\n",
+                lut_mpi_stats.sequence, rank, lut_mpi_stats.batches,
+                lut_mpi_stats.slots, lut_mpi_stats.recovery, lut_mpi_stats.peak);
+        lut_mpi_stats.active = 0;
+    }
+}
+
+void ccubes_mpi_lut_begin(int threads) {
+    GreedyMPIWork marker = {.candidates = LUT_BEGIN, .threads = threads};
+    greedy_mpi_bcast(&marker, 1, sizeof(marker));
+    lut_boundary(LUT_BEGIN, threads);
+}
+
+void ccubes_mpi_lut_end(void) {
+    GreedyMPIWork marker = {.candidates = LUT_END};
+    greedy_mpi_bcast(&marker, 1, sizeof(marker));
+    lut_boundary(LUT_END, 0);
+}
+
+static int construct_slots(uint64_t begin, uint64_t end, int threads, bool strided,
+                           ccubes_range_worker worker, void *data) {
+    int used=0;
+    int ok=ccubes_parallel_for_counted(begin,end,threads,strided,worker,data,&used);
+    if (ok && lut_mpi_stats.active) {
+        ++lut_mpi_stats.batches;
+        lut_mpi_stats.slots+=end-begin;
+        if (used>lut_mpi_stats.peak) lut_mpi_stats.peak=used;
+    }
+    return ok;
+}
+
 static void greedy_mpi_results(GreedyWorkerContext *context, int split, int end,
                                int rank, bool coordinator) {
     size_t count = (size_t)(end - split);
@@ -68,14 +131,15 @@ static int greedy_parallel_construct(
     /* An absolute monotonic deadline is local to each host. Leave existing
      * timed calls on the coordinator. Native discovery batches are atomic. */
     if (size == 1 || end < 2 || context->deadline_nanoseconds)
-        return ccubes_parallel_for(start, end, threads, strided, worker, data);
+        return size==1 ? construct_slots(start,end,threads,strided,worker,data)
+                       : ccubes_parallel_for(start,end,threads,strided,worker,data);
     greedy_mpi_require(start == 0 && end == (uint64_t)context->candidate_count);
     GreedyMPIWork job = {
         context->candidate_count, context->anchor_count, context->variants_per_anchor,
         context->prefix_beam_width, context->ninputs, context->on_rows, context->off_rows,
         context->on_words, context->off_words, context->max_support, threads,
         context->cleanup_prefix != NULL, context->initial_weight, context->threshold,
-        context->tolerance
+        context->tolerance, context->prepared->polarity != NULL
     };
     const double started = MPI_Wtime();
     greedy_mpi_bcast(&job, 1, sizeof(job));
@@ -86,10 +150,11 @@ static int greedy_parallel_construct(
     greedy_mpi_bcast(context->root_scores, (size_t)job.inputs * 2, sizeof(GreedyRootScore));
     greedy_mpi_bcast(context->anchors, job.anchors, sizeof(GreedyAnchor));
     greedy_mpi_bcast(context->prefix_beam_vertices, (size_t)job.anchors * job.beam, sizeof(int));
+    if (job.restricted)
+        greedy_mpi_bcast(context->prepared->polarity, job.inputs, 1);
     const int split = job.candidates / size;
     const double dispatched = MPI_Wtime();
-    if (split)
-        greedy_mpi_require(ccubes_parallel_for(0, (uint64_t)split, threads, strided, worker, data));
+    greedy_mpi_require(construct_slots(0,(uint64_t)split,threads,strided,worker,data));
     const double local_done = MPI_Wtime();
     for (int rank = 1; rank < size; ++rank)
         greedy_mpi_results(context, (int)((int64_t)job.candidates * rank / size),
@@ -204,6 +269,7 @@ int ccubes_mpi_rwls_ranks(void) {
 }
 
 void ccubes_mpi_rwls_start(void) {
+    if (lut_mpi_stats.active) lut_mpi_stats.recovery++;
     GreedyMPIWork marker = {.candidates = -3};
     greedy_mpi_bcast(&marker, 1, sizeof(marker));
 }
@@ -274,6 +340,10 @@ static void greedy_mpi_follow(int rank, int size) {
         GreedyMPIWork job = {0};
         greedy_mpi_bcast(&job, 1, sizeof(job));
         if (!job.candidates) break;
+        if (job.candidates == LUT_BEGIN || job.candidates == LUT_END) {
+            lut_boundary(job.candidates, job.threads);
+            continue;
+        }
         if (job.candidates == -5) {
             enter_output_team(rank, job.anchors);
             if (rank < job.anchors) {
@@ -294,6 +364,7 @@ static void greedy_mpi_follow(int rank, int size) {
         }
 #endif
         if (job.candidates == -3) {
+            if (lut_mpi_stats.active) lut_mpi_stats.recovery++;
             ccubes_mpi_rwls_follow();
             continue;
         }
@@ -324,6 +395,9 @@ static void greedy_mpi_follow(int rank, int size) {
         greedy_mpi_bcast(workspace.root_scores, (size_t)job.inputs * 2, sizeof(GreedyRootScore));
         greedy_mpi_bcast(workspace.anchors, job.anchors, sizeof(GreedyAnchor));
         greedy_mpi_bcast(workspace.prefix_beam_vertices, (size_t)job.anchors * job.beam, sizeof(int));
+        unsigned char *polarity = job.restricted ? greedy_mpi_alloc(job.inputs, 1) : NULL;
+        if (polarity) greedy_mpi_bcast(polarity, job.inputs, 1);
+        prepared.polarity = polarity;
         WeightedMMCSPriceBatch batch = {
             .capacity = job.candidates,
             .weights = greedy_mpi_alloc(job.candidates, sizeof(double)),
@@ -349,14 +423,14 @@ static void greedy_mpi_follow(int rank, int size) {
         };
         const int begin = (int)((int64_t)job.candidates * rank / size);
         const int end = (int)((int64_t)job.candidates * (rank + 1) / size);
-        if (begin < end)
-            greedy_mpi_require(ccubes_parallel_for((uint64_t)begin, (uint64_t)end,
-                threads, false, greedy_construct_range, &context));
+        greedy_mpi_require(construct_slots((uint64_t)begin,(uint64_t)end,
+                threads,false,greedy_construct_range,&context));
         greedy_mpi_results(&context, begin, end, rank, false);
         free(pi.ON_set);
         free(prepared.on_columns);
         free(prepared.off_columns);
         free(weights);
+        free(polarity);
         free(batch.weights);
         free(batch.anchors);
         free(batch.support_sizes);

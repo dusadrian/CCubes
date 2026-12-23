@@ -514,21 +514,28 @@ progressive_native_master_solve_with_polish_incumbent(
      * larger weight among equal-cardinality alternatives.  Consequently the
      * primary cube-count objective and its lower bound are untouched.
      */
-    solve_scp_lagrangian_with_multipliers_and_polish_incumbent(
-        &chart,
-        literal_weights,
-        solution,
-        cardinality,
-        effort_level,
-        initial_solution,
-        initial_cardinality,
-        false,
-        row_multipliers,
-        master->rows,
-        polish_incumbent,
-        polish_incumbent_cardinality,
-        initial_multipliers
-    );
+    if (master->lut_seed) {
+        solve_scp_lagrangian_lut_seed(
+            &chart, literal_weights, solution, cardinality, effort_level,
+            initial_solution, initial_cardinality, row_multipliers,
+            polish_incumbent, polish_incumbent_cardinality, initial_multipliers);
+    } else {
+        solve_scp_lagrangian_with_multipliers_and_polish_incumbent(
+            &chart,
+            literal_weights,
+            solution,
+            cardinality,
+            effort_level,
+            initial_solution,
+            initial_cardinality,
+            false,
+            row_multipliers,
+            master->rows,
+            polish_incumbent,
+            polish_incumbent_cardinality,
+            initial_multipliers
+        );
+    }
     free(allocated_weights);
     return *cardinality >= 0
         ? PROGRESSIVE_NATIVE_MASTER_OK

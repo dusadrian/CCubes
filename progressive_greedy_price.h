@@ -20,6 +20,8 @@ void progressive_greedy_price_workspace_destroy(
     ProgressiveGreedyPriceWorkspace *workspace
 );
 
+typedef struct { int first, second; } ProgressiveGreedyPair;
+
 typedef struct {
     ProgressiveGreedyPriceWorkspace *workspace;
     int requested_threads;
@@ -32,6 +34,8 @@ typedef struct {
     uint64_t deadline_nanoseconds;
     double reduced_cost_threshold;
     double reduced_cost_tolerance;
+    /* Optional ordered pair per start. Only common literals are eligible. */
+    const ProgressiveGreedyPair *pairs;
 } ProgressiveGreedyPriceOptions;
 
 typedef struct {

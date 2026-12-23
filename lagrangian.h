@@ -214,6 +214,14 @@ const char *lagrangian_polish_stop_reason_name(
     LagrangianPolishStopReason reason
 );
 
+/* Native LUT seed only. The bounded finish uses a fixed search partition. */
+void solve_scp_lagrangian_lut_seed(
+    const PIChartView *chart, const double *weights, int *solution, int *solmin,
+    int effort_level, const int *initial_solution, int initial_solmin,
+    double *row_multipliers, const int *polish_incumbent,
+    int polish_incumbent_cardinality, const double *initial_multipliers
+);
+
 void solve_scp_lagrangian(
     const PIChartView *chart, // bit-packed column-major coverage
     const double weights[], // can be NULL; higher is better (tie-break inside heuristics)

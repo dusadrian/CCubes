@@ -1205,7 +1205,7 @@ void resize(
         error_message("Invalid type for resizing.");
     }
 
-    if (increase <= 0 || size < 0 || nrows <= 0) {
+    if (increase <= 0 || size < 0 || increase > INT_MAX - size || nrows <= 0) {
         error_message("Invalid parameters for resizing.");
     }
 
@@ -1842,7 +1842,8 @@ bool prepare_off_compat_masks(
 
 void write_pla_file(
     const char *filename,
-    PIstorage *PInfo
+    PIstorage *PInfo,
+    bool single_output
 ) {
     FILE *file = fopen(filename, "w");
     if (!file) {
@@ -1899,7 +1900,7 @@ void write_pla_file(
 
             // Check if the row is already in unique_rows
             bool is_unique = true;
-            for (int i = 0; i < unique_count; i++) {
+            for (int i = 0; !single_output && i < unique_count; i++) {
                 if (memcmp(unique_rows[i].inputs, current_row, ninputs * sizeof(int)) == 0) {
                     // Row already exists, update the output part
                     unique_rows[i].outputs[o] = 1;
@@ -3301,7 +3302,9 @@ int process_task(
                     int *covsum = PInfo[o].covsum;
 
                     // Ensure capacity before writing the next PI
-                    if ((*foundPI + 1) > *estimPI) {
+                    if (*foundPI >= *estimPI) {
+                        if (*estimPI == INT_MAX) error_message("PI count exceeds the chart format.");
+                        if (increase > INT_MAX - *estimPI) increase = INT_MAX - *estimPI;
                         resize((void**)&pichart_pos,    TYPE_UINT64, increase, *estimPI, pichart_words);
                         resize((void**)&implicants_pos, TYPE_UINT64, increase, *estimPI, implicant_words);
                         resize((void**)&implicants_val, TYPE_UINT64, increase, *estimPI, implicant_words);

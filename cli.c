@@ -19,7 +19,7 @@
 
 typedef enum {
     BITS, THREADS, WEIGHTS, SOLVER, EFFORT, DETERMINISTIC, CERTIFY,
-    POOL, LOCK_STATS, DEBUG, DEBUG_FILE, LOG_FILE, HELP,
+    POOL, SINGLE_OUTPUT, LUT_SIZE, LUT_RESUME, LUT_REPLAY, LOCK_STATS, DEBUG, DEBUG_FILE, LOG_FILE, HELP,
     PROGRESSIVE_COVER, IPC_FAST, IPC_REPAIR, IPC_NO_REPAIR, ROUTE,
     CHECKPOINT_AFTER, CHECKPOINT_EVERY, CHECKPOINT, RESUME, INSPECT, INSPECT_LEVEL,
     CERTIFY_SYSTEMATIC, CERTIFICATION_TIME_LIMIT, SYSTEMATIC_SAT_OVERLAP,
@@ -43,6 +43,10 @@ static const Option option_table[] = {
     {"weights", "w", true, WEIGHTS, "none, complexity (default), or sharing"},
     {"solver", "s", true, SOLVER, "hybrid (default) or gurobi"},
     {"effort", "e", true, EFFORT, "hybrid effort: 0 (default), 1, or 2"},
+    {"lut", NULL, true, LUT_SIZE, "synthesize an optimized BLIF network from binary .type fr points with at most K inputs per LUT (4 to 8, default 6)"},
+    {"lut-resume", NULL, true, LUT_RESUME, "continue integrated LUT optimization from a checkpoint directory"},
+    {"lut-replay", NULL, true, LUT_REPLAY, "repeat refinement from a frozen post-IPC directory, skipping IPC"},
+    {"single-output", NULL, false, SINGLE_OUTPUT, "minimize and emit each output independently"},
     {"deterministic", "d", false, DETERMINISTIC, "canonical PI ordering"},
     {"certify", "c", false, CERTIFY, "complete-prime enumeration and exact cover (point rows only)"},
     {"pool", "p", false, POOL, "automatic equal-cardinality cover pooling; implies sharing weights"},
@@ -83,12 +87,15 @@ static void print_options(FILE *out, OptionId first, OptionId last) {
         const Option *option = &option_table[i];
         if (option->id < first || option->id > last) continue;
         fprintf(out, "  --%s%s\n      %s\n", option->name,
-                option->takes_value ? " VALUE" : "", option->description);
+                option->id == LUT_SIZE ? " [K]" : option->takes_value ? " VALUE" : "",
+                option->description);
     }
 }
 
 void cli_help(FILE *out) {
     fprintf(out, "Usage: ccubes [options] source.pla [dest.pla]\n"
+                 "       ccubes --lut [K] [--threads N] source.pla dest.blif\n"
+                 "       ccubes (--lut-resume DIR | --lut-replay DIR) [--lut K] [--threads N] source.pla dest.blif\n"
                  "       ccubes --resume FILE [options]\n"
                  "       ccubes --inspect FILE [--inspect-level 0|1]\n"
                  "Options accept --name VALUE or --name=VALUE.\n\n"
@@ -154,6 +161,12 @@ static bool apply_option(OptionId id, char *value, CliOptions *o) {
             else if (!parse_integer(value, &o->solver) || o->solver > 1) return false;
             return true;
         case EFFORT: return parse_integer(value, &o->effort) && o->effort <= 2;
+        case LUT_RESUME: o->lut_resume = value; o->lut = true; return true;
+        case LUT_REPLAY: o->lut_replay = value; o->lut = true; return true;
+        case LUT_SIZE:
+            o->lut = true;
+            return !value || (parse_integer(value, &o->lut_size) && o->lut_size >= 4 && o->lut_size <= 8);
+        case SINGLE_OUTPUT: o->single_output = true; return true;
         case DETERMINISTIC: o->deterministic = true; return true;
         case CERTIFY: o->certify = true; return true;
         case CERTIFY_SYSTEMATIC: o->certify_systematic = true; return true;
@@ -245,6 +258,8 @@ int cli_parse(int argc, char *const argv[], CliOptions *o, FILE *err) {
                      .systematic_budget = {.weighted_seconds = 10.0, .sat_seconds = 2.0,
                                            .verifier_seconds = 1.0}};
     ccubes_options_reset();
+    o->lut_size = 6;
+    bool non_lut_option = false, explicit_threads = false;
     bool positional_only = false;
     bool inspect_level_set = false;
     for (int i = 1; i < argc; ++i) {
@@ -265,7 +280,7 @@ int cli_parse(int argc, char *const argv[], CliOptions *o, FILE *err) {
 
         int extra = ccubes_options_parse(argc, argv, &i, err);
         if (extra < 0) return -1;
-        if (extra > 0) continue;
+        if (extra > 0) { non_lut_option = true; continue; }
         const Option *option = NULL;
         char *value = NULL;
         bool legacy = arg[1] != '-';
@@ -309,6 +324,8 @@ int cli_parse(int argc, char *const argv[], CliOptions *o, FILE *err) {
             return -1;
         }
         if (option->id == HELP) return 1;
+        if (option->id == THREADS) explicit_threads = true;
+        else if (option->id != LUT_SIZE && option->id != LUT_RESUME && option->id != LUT_REPLAY) non_lut_option = true;
         if (legacy) o->legacy_options = true;
         /* Decode -iLEVEL=FILE and -dbgLEVEL=FILE without modifying argv. */
         char number[64];
@@ -340,19 +357,29 @@ int cli_parse(int argc, char *const argv[], CliOptions *o, FILE *err) {
             } else if (!value && option->id == DEBUG) value = "0";
         }
         if (legacy && option->id == RESUME && value && *value == '=') ++value;
-        if (option->takes_value && !value) {
+        if (option->id == LUT_SIZE && !value) {
+            /* Only a whole decimal token is a width. Leave filenames such as 6.pla alone. */
+            const char *next = i + 1 < argc ? argv[i + 1] : NULL;
+            if (next && *next && strspn(next, "0123456789") == strlen(next))
+                value = argv[++i];
+        } else if (option->takes_value && !value) {
             if (i + 1 >= argc || argv[i + 1][0] == '-') {
                 fprintf(err, "--%s requires a value.\n", option->name);
                 return -1;
             }
             value = argv[++i];
         }
-        if ((option->takes_value && !*value) || !apply_option(option->id, value, o)) {
+        if ((value && !*value) || !apply_option(option->id, value, o)) {
             fprintf(err, "Invalid value for --%s: %s (%s)\n", option->name,
                     value ? value : "", option->description);
             return -1;
         }
         if (option->id == INSPECT_LEVEL) inspect_level_set = true;
+    }
+    if (o->lut && (non_lut_option || (o->lut_resume && o->lut_replay) ||
+                   (explicit_threads && (o->adaptive_projection || o->threads < 0)) || !o->source || !o->destination)) {
+        fprintf(err, "LUT synthesis requires source.pla and dest.blif. Use only --lut [K], numeric --threads N and at most one of --lut-resume DIR or --lut-replay DIR.\n");
+        return -1;
     }
     if (inspect_level_set && !o->inspect) {
         fprintf(err, "--inspect-level requires --inspect FILE.\n");
@@ -375,5 +402,9 @@ int cli_parse(int argc, char *const argv[], CliOptions *o, FILE *err) {
         return -1;
     }
     if (o->pool) o->weights = 2;
+    if (o->single_output && o->weights == 2) {
+        fprintf(err, "--single-output conflicts with --pool and --weights sharing.\n");
+        return -1;
+    }
     return 0;
 }

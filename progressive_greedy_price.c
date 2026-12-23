@@ -42,6 +42,7 @@ typedef struct {
     const double *row_weights;
     const GreedyRootScore *root_scores;
     const GreedyAnchor *anchors;
+    const ProgressiveGreedyPair *pairs;
     int anchor_count;
     int variants_per_anchor;
     int prefix_beam_width;
@@ -621,6 +622,8 @@ static void greedy_construct_range(
         int anchor_rank = rank / context->variants_per_anchor;
         int variant = rank % context->variants_per_anchor;
         int anchor_index = context->anchors[anchor_rank].row;
+        const int *partner = context->pairs ? context->pi->ON_set +
+            (size_t)context->pairs[anchor_rank].second * context->ninputs : NULL;
         const int *anchor = &context->pi->ON_set[
             (size_t)anchor_index * (size_t)context->ninputs
         ];
@@ -754,6 +757,9 @@ static void greedy_construct_range(
 
             for (int vertex = 0; vertex < context->ninputs; ++vertex) {
                 if (selected[vertex]) continue;
+                if (partner && anchor[vertex] != partner[vertex]) continue;
+                if (context->prepared->polarity &&
+                    anchor[vertex] != context->prepared->polarity[vertex]) continue;
                 context->literal_evaluations[rank]++;
                 bool mismatch_complement = anchor[vertex] == 2;
                 const GreedyRootScore *root = selected_count == 0
@@ -1156,6 +1162,17 @@ ProgressiveGreedyPriceStatus progressive_greedy_price_batch(
     const int on_words = prepared->on_column_words;
     const int off_words = prepared->off_column_words;
     int anchor_count = options->anchor_limit;
+    if (options->pairs) {
+        if (anchor_count > on_rows || options->scout_anchor_potential ||
+            options->forced_prefix_depth || options->beam_candidate_budget)
+            return PROGRESSIVE_GREEDY_PRICE_INVALID;
+        for (int i = 0; i < anchor_count; ++i) {
+            ProgressiveGreedyPair pair = options->pairs[i];
+            if (pair.first < 0 || pair.first >= on_rows ||
+                pair.second < 0 || pair.second >= on_rows || pair.first == pair.second)
+                return PROGRESSIVE_GREEDY_PRICE_INVALID;
+        }
+    }
     if (anchor_count > on_rows) anchor_count = on_rows;
     int candidate_count = 0;
     int prefix_beam_width = 0;
@@ -1352,9 +1369,16 @@ ProgressiveGreedyPriceStatus progressive_greedy_price_batch(
         };
         initial_weight += row_weights[row];
     }
-    greedy_select_anchors(
-        anchors, on_rows, options->scout_anchor_potential ? on_rows : anchor_count
-    );
+    if (options->pairs) {
+        for (int i = 0; i < anchor_count; ++i) {
+            int row = options->pairs[i].first;
+            anchors[i] = (GreedyAnchor){.weight = row_weights[row], .row = row};
+        }
+    } else {
+        greedy_select_anchors(
+            anchors, on_rows, options->scout_anchor_potential ? on_rows : anchor_count
+        );
+    }
     if (options->scout_anchor_potential && anchor_count < on_rows) {
         memset(
             batch->support_sizes,
@@ -1448,6 +1472,7 @@ ProgressiveGreedyPriceStatus progressive_greedy_price_batch(
         .row_weights = row_weights,
         .root_scores = root_scores,
         .anchors = anchors,
+        .pairs = options->pairs,
         .anchor_count = anchor_count,
         .variants_per_anchor = variants_per_anchor,
         .prefix_beam_width = prefix_beam_width,

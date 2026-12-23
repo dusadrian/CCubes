@@ -86,7 +86,7 @@ WEIGHTED_POLISH_SRC := ipc_weighted_cover.c ipc_weighted_verify.c
 # Explicit membership prevents stray experimental files entering production.
 SRC := binomial.c bounded_mmcs.c ccubes_threads.c certified_stop.c \
   checkpoint.c cover_validation.c debug.c gurobi.c \
-  lagrangian.c lock_stats.c main.c one_cube.c \
+  lagrangian.c lock_stats.c lut_cover.c main.c one_cube.c \
   pool_selection.c prime_check.c \
   progressive_column_pool.c progressive_cover.c progressive_dual_calibration.c \
   progressive_global_bound.c progressive_greedy_price.c progressive_input.c progressive_joint_patterns.c progressive_patterns.c progressive_literal_polish.c literal_cover.c \
@@ -97,7 +97,7 @@ SRC := binomial.c bounded_mmcs.c ccubes_threads.c certified_stop.c \
   runtime_options.c
 OBJ  := $(SRC:.c=.o)
 progressive_greedy_price.o progressive_native_cover.o progressive_rwls.o: CPPFLAGS += -DCCUBES_RWLS_PORTFOLIO
-OBJ += ipc_rwls_group.o
+OBJ += ipc_rwls_group.o joint_redistribute.o lut_network.o lut_packing.o lut_aig.o lut_optimize.o lut_run.o
 ifeq ($(UNAME_S),Darwin)
   LDLIBS += -lc++
 else
@@ -105,6 +105,10 @@ else
 endif
 
 DEP  := $(OBJ:.o=.d)
+ifeq ($(UNAME_S),Linux)
+  LDLIBS += -lcrypto
+endif
+
 BIN  := ccubes
 
 # Track project-header dependencies so incremental builds cannot mix object
@@ -208,7 +212,7 @@ all: $(BIN)
 # Header dependencies alone cannot detect a changed compiler, backend or flags.
 # Keep the stamp's timestamp unchanged when the effective configuration matches.
 build_shell_quote = '$(subst ','"'"',$(1))'
-BUILD_CONFIG_SUM := $(shell printf '%s\n' $(call build_shell_quote,CC=$(CC)) $(call build_shell_quote,CFLAGS=$(CFLAGS)) $(call build_shell_quote,LDFLAGS=$(LDFLAGS)) $(call build_shell_quote,LDLIBS=$(LDLIBS)) | cksum)
+BUILD_CONFIG_SUM := $(shell printf '%s\n' $(call build_shell_quote,CC=$(CC)) $(call build_shell_quote,CFLAGS=$(CFLAGS)) $(call build_shell_quote,CXX=$(CXX)) $(call build_shell_quote,CXXFLAGS=$(CXXFLAGS)) $(call build_shell_quote,LDFLAGS=$(LDFLAGS)) $(call build_shell_quote,LDLIBS=$(LDLIBS)) | cksum)
 SAVED_BUILD_CONFIG_SUM := $(shell sed -n '1p' .build-config 2>/dev/null)
 .PHONY: FORCE_BUILD_CONFIG
 FORCE_BUILD_CONFIG:
@@ -220,7 +224,7 @@ $(OBJ) $(BIN): FORCE_BUILD_CONFIG
 endif
 
 .build-config: FORCE_BUILD_CONFIG
-	@printf '%s\n' $(call build_shell_quote,$(BUILD_CONFIG_SUM)) $(call build_shell_quote,CC=$(CC)) $(call build_shell_quote,CFLAGS=$(CFLAGS)) $(call build_shell_quote,LDFLAGS=$(LDFLAGS)) $(call build_shell_quote,LDLIBS=$(LDLIBS)) > $@.tmp
+	@printf '%s\n' $(call build_shell_quote,$(BUILD_CONFIG_SUM)) $(call build_shell_quote,CC=$(CC)) $(call build_shell_quote,CFLAGS=$(CFLAGS)) $(call build_shell_quote,CXX=$(CXX)) $(call build_shell_quote,CXXFLAGS=$(CXXFLAGS)) $(call build_shell_quote,LDFLAGS=$(LDFLAGS)) $(call build_shell_quote,LDLIBS=$(LDLIBS)) > $@.tmp
 	@if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv -f $@.tmp $@; fi
 
 $(OBJ): .build-config
@@ -231,7 +235,7 @@ $(BIN): $(OBJ) .build-config
 %.o: %.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
 
-ipc_rwls_group.o: ipc_rwls_group.cpp
+ipc_rwls_group.o joint_redistribute.o lut_network.o lut_packing.o lut_aig.o lut_optimize.o lut_run.o: %.o: %.cpp
 	$(CXX) $(CXXFLAGS) -std=c++17 -MMD -MP -c $< -o $@
 
 clean:

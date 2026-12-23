@@ -429,6 +429,8 @@ static int fit_rows(PolishProposalContext *context, int worker_id, int private_c
             agreement[input] = 0;
             continue;
         }
+        if (context->prepared->polarity &&
+            agreement[input] != context->prepared->polarity[input]) continue;
         uint64_t *mask = &masks[
             (size_t)candidates * (size_t)off_stride
         ];

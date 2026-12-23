@@ -2,6 +2,7 @@
 #include <limits.h>
 #include <mpi.h>
 #include <pthread.h>
+#include <unistd.h>
 
 static int systematic_rank;
 static int systematic_ranks = 1;
@@ -51,6 +52,51 @@ static void systematic_transfer(void *data, size_t bytes, int peer) {
         next += chunk;
         bytes -= (size_t)chunk;
     }
+}
+
+/* Slurm reports MiB, with zero meaning the whole node. Ignore malformed
+ * or unbounded values. A CPU-based limit applies to this rank alone. */
+static uint64_t systematic_slurm_value(const char *name) {
+    const char *s = getenv(name);
+    if (!s || *s < '0' || *s > '9') return 0;
+    char *end;
+    errno = 0;
+    unsigned long long value = strtoull(s, &end, 10);
+    return errno || *end ? 0 : value;
+}
+
+static uint64_t systematic_growth_budget(void) {
+    /* Share host memory across colocated ranks, including local MPI runs.
+     * Reserve at most 1/16 of that share for spare columns across outputs.
+     * The rest must also accommodate live columns, copies and the solver. */
+    MPI_Comm local;
+    int peers;
+    systematic_require(MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED,
+        systematic_rank, MPI_INFO_NULL, &local) == MPI_SUCCESS, "cannot group local ranks");
+    MPI_Comm_size(local, &peers);
+    MPI_Comm_free(&local);
+    uint64_t budget = CCUBES_INITIAL_PI_MEMORY_BYTES;
+    long pages = sysconf(_SC_PHYS_PAGES), page_size = sysconf(_SC_PAGESIZE);
+#ifdef _SC_AVPHYS_PAGES
+    long available = sysconf(_SC_AVPHYS_PAGES);
+    if (available > 0 && available < pages) pages = available;
+#endif
+    if (pages > 0 && page_size > 0 && (uint64_t)pages <= UINT64_MAX / page_size) {
+        uint64_t share = (uint64_t)pages * page_size / peers / 16;
+        if (share < budget) budget = share;
+    }
+    uint64_t mib = systematic_slurm_value("SLURM_MEM_PER_NODE");
+    if (mib && mib <= UINT64_MAX >> 20) {
+        uint64_t share = (mib << 20) / peers / 16;
+        if (share < budget) budget = share;
+    }
+    mib = systematic_slurm_value("SLURM_MEM_PER_CPU");
+    uint64_t cpus = systematic_slurm_value("SLURM_CPUS_PER_TASK");
+    if (mib && cpus && mib <= (UINT64_MAX >> 20) / cpus) {
+        uint64_t share = (mib * cpus << 20) / 16;
+        if (share < budget) budget = share;
+    }
+    return budget;
 }
 
 static void systematic_reserve(PIstorage *pi, int count, int words) {
@@ -138,14 +184,14 @@ static double systematic_elapsed(const PIWorkerContext *ctx) {
            (double)(now.tv_nsec - ctx->start_time.tv_nsec) / 1e9;
 }
 
-/* Check the coordinator's clock between batches. One wave across all ranks
- * is the minimum useful granularity for large teams. Keep small teams from
- * paying for one collective per support. */
+/* The coordinator checks deadlines between batches. Uninterrupted fixed
+ * teams still consume the whole remaining level without intermediate barriers. */
 static uint64_t systematic_batches(PIWorkerContext *ctx, const SystematicJob *job, int threads,
                                    ProjectionResources *policy) {
     uint64_t first = job->first_task;
-    uint64_t batch_size = (uint64_t)systematic_ranks * (uint64_t)threads;
-    if (batch_size < 32) batch_size = 32;
+    const bool bulk = job->checkpointing && !job->automatic && !job->overlap &&
+                      ctx->checkpoint_after_sec <= 0.0;
+    uint64_t batch_size = projection_batch_limit(systematic_ranks, threads, bulk);
 
     if (!systematic_rank && job->automatic) projection_begin(policy, threads, systematic_ranks);
     for (;;) {
@@ -155,6 +201,8 @@ static uint64_t systematic_batches(PIWorkerContext *ctx, const SystematicJob *jo
             bool save = false;
             if (job->checkpointing) {
                 double elapsed = systematic_elapsed(ctx);
+                if (bulk && ctx->checkpoint_deadline_sec - elapsed <= 0.05)
+                    batch_size = projection_batch_limit(systematic_ranks, threads, false);
                 bool hard_due = ctx->checkpoint_after_sec > 0.0 && elapsed >= ctx->checkpoint_after_sec;
                 bool periodic_due = first > job->first_task && first < job->end_task &&
                                     elapsed >= ctx->checkpoint_deadline_sec;
@@ -181,6 +229,13 @@ static uint64_t systematic_batches(PIWorkerContext *ctx, const SystematicJob *jo
                 }
                 if ((job->checkpointing || job->overlap) && count > batch_size)
                     count = batch_size;
+                if (first == job->first_task && !job->automatic && job->checkpointing) {
+                    DBG_INFO_BLOCK {
+                        fprintf(debug_out, "CCUBES_PI_BATCH level=%d ranks=%d threads=%d "
+                                "limit=%llu tasks=%llu\n", job->level, systematic_ranks, threads,
+                                (unsigned long long)batch_size, (unsigned long long)count);
+                    }
+                }
                 block.end = first + count;
                 if (job->automatic) started = ccubes_monotonic_nanoseconds();
             }

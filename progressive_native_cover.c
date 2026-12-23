@@ -1684,7 +1684,9 @@ static ProgressiveCoverStatus generate_native_private_micro_price(
         .cache_edge_words = true,
         .disable_cover_bound = false,
         .anchor_limit = 0,
-        .deadline_nanoseconds = native_private_micro_price_deadline(
+        .logical_tasks = options->lut_seed ? 12 : 0,
+        .nodes_per_task = options->lut_seed ? 2048 : 0,
+        .deadline_nanoseconds = options->lut_seed ? 0 : native_private_micro_price_deadline(
             options, global_deadline
         )
     };
@@ -1772,7 +1774,7 @@ static ProgressiveCoverStatus generate_native_private_micro_price(
         price.anchors_total,
         (unsigned long long)price.search_nodes,
         price.anchor_sweep_complete ? "yes" : "no",
-        price_status == WEIGHTED_MMCS_PRICE_LIMIT_REACHED ? "yes" : "no",
+        !options->lut_seed && price_status == WEIGHTED_MMCS_PRICE_LIMIT_REACHED ? "yes" : "no",
         (double)(native_monotonic_nanoseconds() - started) / 1e9
     );
     free(cover_counts); free(owners); free(owner_private); free(pattern);
@@ -2576,6 +2578,108 @@ static ProgressiveCoverStatus apply_native_repair(
     return PROGRESSIVE_COVER_OK;
 }
 
+enum { LUT_PAIR_LIMIT = 64, LUT_PAIR_CHECKS = 32768 };
+typedef struct { int row; double price; } LutStart;
+typedef struct { int left, right; double sum; } LutPairEntry;
+
+static int lut_start_order(const void *a, const void *b) {
+    const LutStart *x = a, *y = b;
+    if (x->price != y->price) return x->price > y->price ? -1 : 1;
+    return x->row - y->row;
+}
+
+static bool lut_pair_before(LutPairEntry x, LutPairEntry y) {
+    if (x.sum != y.sum) return x.sum > y.sum;
+    if (x.left != y.left) return x.left < y.left;
+    return x.right < y.right;
+}
+
+static void lut_pair_sift(LutPairEntry *heap, int n, int parent) {
+    while (parent < n / 2) {
+        int k = 2 * parent + 1;
+        if (k + 1 < n && lut_pair_before(heap[k + 1], heap[k])) ++k;
+        if (!lut_pair_before(heap[k], heap[parent])) break;
+        LutPairEntry swap = heap[parent];
+        heap[parent] = heap[k];
+        heap[k] = swap;
+        parent = k;
+    }
+}
+
+/* The strongest product covering both rows contains all their common
+ * permitted literals. If it still hits an OFF row no weaker product works. */
+static bool lut_pair_legal(const WeightedMMCSPreparedRows *p,
+                           const int *a, const int *b) {
+    const int words = p->off_column_words;
+    for (int j = 0; j < words; ++j) {
+        uint64_t live = UINT64_MAX;
+        if (j == words - 1 && p->off_rows % 64)
+            live = (UINT64_C(1) << (p->off_rows % 64)) - 1;
+        for (int k = 0; live && k < p->ninputs; ++k) {
+            if (a[k] != b[k] || (p->polarity && a[k] != p->polarity[k])) continue;
+            uint64_t ones = p->off_columns[(size_t)k * words + j];
+            live &= a[k] == 2 ? ones : ~ones;
+        }
+        if (live) return false;
+    }
+    return true;
+}
+
+/* Merge the sorted suffixes of the price vector. A pair already covered
+ * together by a chart column does not need another joint start. */
+static int lut_pair_starts(const PIstorage *pi, const WeightedMMCSPreparedRows *p,
+                           const ProgressiveNativeMaster *master, const double *prices,
+                           ProgressiveGreedyPair *pairs, int *examined) {
+    const int rows = p->on_rows;
+    int n = 0;
+    for (int i = 0; i < rows; ++i) n += prices[i] > 0;
+    if (n < 2) return 0;
+    LutStart *v = calloc((size_t)n, sizeof(*v));
+    LutPairEntry *heap = calloc((size_t)n, sizeof(*heap));
+    if (!v || !heap) {
+        free(heap);
+        free(v);
+        return -1;
+    }
+    int next = 0;
+    for (int i = 0; i < rows; ++i)
+        if (prices[i] > 0) v[next++] = (LutStart){i, prices[i]};
+    qsort(v, (size_t)n, sizeof(*v), lut_start_order);
+
+    const double threshold = 1.0 + PROGRESSIVE_NATIVE_RC_TOL;
+    int len = 0, count = 0;
+    for (int i = 0; i + 1 < n; ++i) {
+        double sum = v[i].price + v[i + 1].price;
+        if (sum <= threshold) break;
+        heap[len++] = (LutPairEntry){i, i + 1, sum};
+    }
+    for (int i = len / 2; i > 0; --i) lut_pair_sift(heap, len, i - 1);
+    while (len && count < LUT_PAIR_LIMIT && count < rows && *examined < LUT_PAIR_CHECKS) {
+        int a = heap[0].left, b = heap[0].right;
+        if (b + 1 < n && v[a].price + v[b + 1].price > threshold)
+            heap[0] = (LutPairEntry){a, b + 1, v[a].price + v[b + 1].price};
+        else
+            heap[0] = heap[--len];
+        lut_pair_sift(heap, len, 0);
+        ++*examined;
+
+        int i = v[a].row, j = v[b].row;
+        const uint64_t left = UINT64_C(1) << (i % 64);
+        const uint64_t right = UINT64_C(1) << (j % 64);
+        int col = 0;
+        for (; col < master->count; ++col) {
+            const uint64_t *bits = master->coverage + (size_t)col * master->words;
+            if ((bits[i / 64] & left) && (bits[j / 64] & right)) break;
+        }
+        if (col == master->count && lut_pair_legal(p,
+                pi->ON_set + (size_t)i * p->ninputs, pi->ON_set + (size_t)j * p->ninputs))
+            pairs[count++] = (ProgressiveGreedyPair){i, j};
+    }
+    free(heap);
+    free(v);
+    return count;
+}
+
 static ProgressiveCoverStatus price_and_insert_native_candidates(
     const PIstorage *pi,
     const WeightedMMCSPreparedRows *prepared,
@@ -2583,6 +2687,7 @@ static ProgressiveCoverStatus price_and_insert_native_candidates(
     ProgressiveCoverResult *result,
     ProgressiveNativeMaster *master,
     const double *pricing_weights,
+    const ProgressiveGreedyPair *pairs,
     int anchor_limit,
     int forced_prefix_depth,
     bool scout_anchor_potential,
@@ -2611,6 +2716,7 @@ static ProgressiveCoverStatus price_and_insert_native_candidates(
     batch->count = 0;
     ProgressiveGreedyPriceOptions price_options = {
         .workspace = price_workspace,
+        .pairs = pairs,
         .requested_threads = options->requested_threads,
         .anchor_limit = anchor_limit,
         .forced_prefix_depth = forced_prefix_depth,
@@ -2864,6 +2970,7 @@ ProgressiveCoverStatus progressive_native_cover_run(
         status = PROGRESSIVE_COVER_OUT_OF_MEMORY;
         goto cleanup;
     }
+    prepared.polarity = options->seed_polarity;
     if (!progressive_native_master_initialize(
         &master,
         rows,
@@ -2873,6 +2980,7 @@ ProgressiveCoverStatus progressive_native_cover_run(
         status = PROGRESSIVE_COVER_OUT_OF_MEMORY;
         goto cleanup;
     }
+    master.lut_seed = options->lut_seed;
     if (!progressive_native_master_set_max_support(
         &master,
         options->greedy_max_support
@@ -3087,21 +3195,19 @@ ProgressiveCoverStatus progressive_native_cover_run(
             ? rows
             : candidate_capacity_int
     );
-    if (batch_capacity64 > candidate_capacity) {
-        batch_capacity64 = candidate_capacity;
-    }
-    if (
-        batch_capacity64 < candidate_capacity ||
-        batch_capacity64 > INT_MAX
-    ) {
+    const int pair_limit = rows < LUT_PAIR_LIMIT ? rows : LUT_PAIR_LIMIT;
+    const uint64_t storage = options->lut_seed && candidate_capacity < (uint64_t)pair_limit
+        ? (uint64_t)pair_limit : candidate_capacity;
+    if (storage > batch_capacity64 || storage > INT_MAX) {
         status = PROGRESSIVE_COVER_OUT_OF_MEMORY;
         goto cleanup;
     }
-    const int batch_capacity = (int)batch_capacity64;
+    /* The extra space must not enlarge ordinary or private pricing batches. */
+    const int batch_capacity = (int)candidate_capacity;
     result->batch_capacity = batch_capacity;
     result->greedy_anchor_limit = anchor_limit;
     result->batch_allocated_bytes =
-        (uint64_t)batch_capacity * bytes_per_candidate;
+        storage * bytes_per_candidate;
     fprintf(
         stderr,
         "CCUBES_PROGRESSIVE_NATIVE_PREFIX_POLICY "
@@ -3117,21 +3223,21 @@ ProgressiveCoverStatus progressive_native_cover_run(
 
     multipliers = (double *)malloc((size_t)rows * sizeof(double));
     batch_weights = (double *)malloc(
-        (size_t)batch_capacity * sizeof(double)
+        (size_t)storage * sizeof(double)
     );
     batch_anchors = (int *)malloc(
-        (size_t)batch_capacity * sizeof(int)
+        (size_t)storage * sizeof(int)
     );
     batch_supports = (int *)malloc(
-        (size_t)batch_capacity * sizeof(int)
+        (size_t)storage * sizeof(int)
     );
     batch_vertices = (int *)malloc(
-        (size_t)batch_capacity *
+        (size_t)storage *
         (size_t)ninputs *
         sizeof(int)
     );
     batch_coverage = (uint64_t *)malloc(
-        (size_t)batch_capacity *
+        (size_t)storage *
         (size_t)words *
         sizeof(uint64_t)
     );
@@ -3153,6 +3259,7 @@ ProgressiveCoverStatus progressive_native_cover_run(
     bool native_reduce_expand_periodic_enabled =
         options->native_reduce_expand;
 
+    bool first_empty_seen = false;
     bool native_private_micro_price_attempted = false;
 
     int previous_round_column_floor = -1;
@@ -3175,7 +3282,7 @@ ProgressiveCoverStatus progressive_native_cover_run(
     NativeFeasibilityJumpGate feasibility_jump_gate = {0};
     NativeSoftTarget soft_target = {
         .grace_seconds = 0.0,
-        .requested_seconds = options->time_limit_seconds,
+        .requested_seconds = options->wall_deadline_ns ? 0.0 : options->time_limit_seconds,
         .observed_cardinality = result->cardinality,
         .last_cardinality_improvement_nanoseconds = native_monotonic_nanoseconds(),
         .base_deadline = deadline
@@ -3440,11 +3547,10 @@ resume_native_pricing:
         int added = 0;
         int duplicates = 0;
         /*
-         * Pricing is one atomic work unit.  The orientative output deadline
-         * is checked between rounds instead of truncating a candidate batch
-         * at a machine-dependent wall-clock position.
+         * Preserve complete pricing batches for the ordinary per-output
+         * target. An explicit shared wall target also bounds each batch.
          */
-        const uint64_t pricing_deadline = 0;
+        const uint64_t pricing_deadline = options->wall_deadline_ns ? deadline : 0;
         const int trace_master_columns = master.count;
 
         if (status != PROGRESSIVE_COVER_OK) {
@@ -3458,6 +3564,7 @@ resume_native_pricing:
             result,
             &master,
             pricing_weights,
+            NULL,
             anchor_limit,
             resolved_prefix_depth,
             round <= options->greedy_scout_anchor_rounds,
@@ -3474,6 +3581,31 @@ resume_native_pricing:
             goto cleanup;
         }
         const int ordinary_pricing_added = added;
+        if (options->lut_seed && !first_empty_seen && !added &&
+            !price_stats.deadline_reached &&
+            price_stats.anchors_attempted == (uint64_t)anchor_limit &&
+            price_stats.candidates_constructed == (uint64_t)anchor_limit) {
+            first_empty_seen = true;
+            ProgressiveGreedyPair starts[LUT_PAIR_LIMIT];
+            int examined = 0, extra_added = 0, extra_duplicates = 0;
+            int count = lut_pair_starts(pi, &prepared, &master, pricing_weights,
+                                        starts, &examined);
+            if (count < 0) {
+                status = PROGRESSIVE_COVER_OUT_OF_MEMORY;
+            } else if (count) {
+                WeightedMMCSPriceBatch pairs = batch;
+                pairs.capacity = (int)storage;
+                ProgressiveGreedyPriceStats extra = {0};
+                status = price_and_insert_native_candidates(
+                    pi, &prepared, options, result, &master, pricing_weights,
+                    starts, count, 0, false, 0, pricing_deadline, &pairs, price_workspace,
+                    &extra, &extra_added, &extra_duplicates);
+                result->pricing_threads = price_stats.effective_threads;
+                added += extra_added;
+            }
+            fprintf(stderr, "LUT_PAIR round=%d examined=%d pairs=%d added=%d\n",
+                    round, examined, count, extra_added);
+        }
 
         if (status != PROGRESSIVE_COVER_OK) {
             progressive_native_repair_destroy(&repair_plan);

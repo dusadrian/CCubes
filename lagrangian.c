@@ -436,6 +436,8 @@ static void lagr_merge_teams(LagrangianTeamStats *total, const LagrangianTeamSta
     total->worker_sum += part->worker_sum;
 }
 
+#include "lagr_master_team.h"
+
 static int lagr_run_reduction(int items, int threads, ccubes_range_worker worker,
                                void *context, ccubes_adaptive_team *team) {
     threads = ccubes_adaptive_team_choose(team, (uint64_t)items,
@@ -445,8 +447,7 @@ static int lagr_run_reduction(int items, int threads, ccubes_range_worker worker
     int actual_threads = 1;
     if (threads <= 1) {
         worker(0, (uint64_t)items, 1, 0, 1, context);
-    } else if (!ccubes_parallel_for_counted(0, (uint64_t)items, threads, false,
-                                          worker, context, &actual_threads)) {
+    } else if (!lagr_dispatch(items, threads, worker, context, &actual_threads)) {
         worker(0, (uint64_t)items, 1, 0, 1, context);
         actual_threads = 1;
         team->best = 1;
@@ -454,8 +455,9 @@ static int lagr_run_reduction(int items, int threads, ccubes_range_worker worker
     }
     if (measure) {
         uint64_t finished = ccubes_monotonic_nanoseconds();
-        ccubes_adaptive_team_observe(team, finished > started ? finished - started : 0);
+        lagr_observe(team, finished > started ? finished - started : 0);
     }
+
     return actual_threads;
 }
 
@@ -537,6 +539,7 @@ typedef struct {
     unsigned char *x;
     int cols;
     int bucket_count;
+    LagrBuckets *plan;
 } lagr_reduced_context;
 
 static void lagr_reduced_worker(
@@ -550,14 +553,29 @@ static void lagr_reduced_worker(
     (void)worker_id;
     (void)worker_count;
     lagr_reduced_context *ctx = (lagr_reduced_context *)data;
-    for (uint64_t c0 = start; c0 < end; c0 += stride) {
-        int c = (int)c0;
+    const bool fused = ctx->bucket_count > 0;
+    for (;;) {
+        uint64_t first = start, last = end;
+        int bucket = 0;
+        if (fused) {
+            bucket = lagr_next_bucket(ctx->plan, ctx->bucket_count, &start, end, stride, worker_count);
+            if (bucket < 0) break;
+            lagr_reduction_bucket_bounds(ctx->cols, ctx->bucket_count, bucket, &first, &last);
+        }
         double sum = 0.0;
-        for (int k = 0; k < ctx->rowsCoveredCount[c]; ++k)
-            sum += ctx->t[ctx->rowsCovered[c][k]];
-        double cost = ctx->col_costs ? ctx->col_costs[c] : 1.0;
-        ctx->ls[c] = cost - sum;
-        if (ctx->x) ctx->x[c] = ctx->ls[c] < 0.0;
+        for (uint64_t c0 = first; c0 < last; c0 += fused ? 1 : stride) {
+            int c = (int)c0;
+            double price = 0.0;
+            for (int k = 0; k < ctx->rowsCoveredCount[c]; ++k)
+                price += ctx->t[ctx->rowsCovered[c][k]];
+            double cost = ctx->col_costs ? ctx->col_costs[c] : 1.0;
+            ctx->ls[c] = cost - price;
+            if (ctx->x) ctx->x[c] = ctx->ls[c] < 0.0;
+            if (!fused) continue;
+            if (ctx->ls[c] < 0.0) sum += ctx->ls[c];
+        }
+        if (!fused) break;
+        ctx->partials[bucket] = sum;
     }
 }
 
@@ -570,6 +588,7 @@ typedef struct {
     uint64_t *nonzero_partials;
     int rows;
     int bucket_count;
+    LagrBuckets *plan;
 } lagr_slack_context;
 
 static void lagr_slack_worker(
@@ -583,12 +602,31 @@ static void lagr_slack_worker(
     (void)worker_id;
     (void)worker_count;
     lagr_slack_context *ctx = (lagr_slack_context *)data;
-    for (uint64_t r0 = start; r0 < end; r0 += stride) {
-        int r = (int)r0;
-        int covered = 0;
-        for (int k = 0; k < ctx->colsCoveringCount[r]; ++k)
-            covered += ctx->x[ctx->colsCovering[r][k]];
-        ctx->slack[r] = 1.0 - (double)covered;
+    const bool fused = ctx->bucket_count > 0;
+    for (;;) {
+        uint64_t first = start, last = end;
+        int bucket = 0;
+        if (fused) {
+            bucket = lagr_next_bucket(ctx->plan, ctx->bucket_count, &start, end, stride, worker_count);
+            if (bucket < 0) break;
+            lagr_reduction_bucket_bounds(ctx->rows, ctx->bucket_count, bucket, &first, &last);
+        }
+        double sum = 0.0;
+        uint64_t nonzero = 0;
+        for (uint64_t r0 = first; r0 < last; r0 += fused ? 1 : stride) {
+            int r = (int)r0;
+            int covered = 0;
+            for (int k = 0; k < ctx->colsCoveringCount[r]; ++k)
+                covered += ctx->x[ctx->colsCovering[r][k]];
+            ctx->slack[r] = 1.0 - (double)covered;
+            if (!fused) continue;
+            double value = ctx->slack[r];
+            sum += value * value;
+            if (value != 0.0) ++nonzero;
+        }
+        if (!fused) break;
+        ctx->partials[bucket] = sum;
+        ctx->nonzero_partials[bucket] = nonzero;
     }
 }
 
@@ -617,25 +655,14 @@ static double lagr_compute_slacks(
     static _Thread_local ccubes_adaptive_team teams[65];
     unsigned key = 0;
     for (uint64_t work = lagr_incidence_work + (uint64_t)rows; work; work >>= 1) ++key;
-    int workers = lagr_run_reduction(rows, threads, lagr_slack_worker, &context, &teams[key]);
+    context.plan = lagr_row_plan;
+    if (context.plan) atomic_store_explicit(&context.plan->next, 0, memory_order_relaxed);
+    int workers = lagr_run_reduction(bucket_count,
+        threads, lagr_slack_worker, &context, &teams[key]);
     lagr_record_team(lagr_calibration_stats ? &lagr_calibration_stats->slack_teams
         : &lagr_last_stats.slack_teams, workers);
     /* Preserve every original addition and bucket boundary, independently
        of which executor computed each row's slack. */
-    for (int bucket = 0; bucket < bucket_count; ++bucket) {
-        uint64_t first, last;
-        lagr_reduction_bucket_bounds(rows, bucket_count, bucket, &first, &last);
-        double sum = 0.0;
-        uint64_t nonzero = 0;
-        for (uint64_t row = first; row < last; ++row) {
-            double value = slack[row];
-            sum += value * value;
-            if (value != 0.0) ++nonzero;
-        }
-        partials[bucket] = sum;
-        nonzero_partials[bucket] = nonzero;
-    }
-
     double sum_s2 = 0.0;
     uint64_t nonzero_rows = 0;
     for (int i = 0; i < bucket_count; ++i) {
@@ -1025,15 +1052,16 @@ static int presolve_dominated_columns(
     return removed;
 }
 
-/* Scratch belongs to one solve, not to global or worker-local state. The
- * heuristics are sequential; they can reuse these buffers while parallel
- * reductions retain their fixed logical bucket order. */
+/* Solve-local storage. Only row coverage and counts need private copies. */
 typedef struct {
     unsigned char *row_covered;
     unsigned char *selected;
     int *cover_count;
     int *order;
     double *selected_scores;
+    unsigned char *extra_rows;
+    int *extra_counts;
+    int blocks;
     uint64_t *levelstamp;
     uint64_t *bucket;
     double *slack;
@@ -1045,6 +1073,8 @@ static void lagr_workspace_destroy(LagrangianWorkspace *workspace) {
     free(workspace->cover_count);
     free(workspace->order);
     free(workspace->selected_scores);
+    free(workspace->extra_rows);
+    free(workspace->extra_counts);
     free(workspace->levelstamp);
     free(workspace->bucket);
     free(workspace->slack);
@@ -1184,6 +1214,58 @@ static int lagr_compare_stamp_desc(const void *left, const void *right) {
     return (a < b) - (a > b);
 }
 
+typedef struct {
+    const uint64_t *levels;
+    uint64_t *buffer;
+    int top[LAGRANGIAN_REDUCTION_BUCKET_LIMIT];
+    int length[LAGRANGIAN_REDUCTION_BUCKET_LIMIT];
+    int cols, blocks;
+} LagrGreedyScan;
+
+static void lagr_scan_levels(uint64_t start, uint64_t end, uint64_t stride,
+                             int id, int size, void *data) {
+    (void)id;
+    (void)size;
+    LagrGreedyScan *scan = data;
+    for (uint64_t b = start; b < end; b += stride) {
+        uint64_t first, last;
+        lagr_reduction_bucket_bounds(scan->cols, scan->blocks, (int)b, &first, &last);
+        int top = 0, n = 0;
+        for (uint64_t c = first; c < last; ++c) {
+            uint64_t value = scan->levels[c];
+            int level = (int)(value >> 32);
+            if (level > top) { top = level; n = 0; }
+            if (level == top && top)
+                scan->buffer[first + n++] = (value << 32) | c;
+        }
+        scan->top[b] = top;
+        scan->length[b] = n;
+    }
+}
+
+static int lagr_gather_levels(uint64_t *levels, uint64_t *buffer, int cols,
+                              int blocks, int *top) {
+    LagrGreedyScan scan = {.levels = levels, .buffer = buffer, .cols = cols, .blocks = blocks};
+    int actual = 1;
+    if (!lagr_dispatch(blocks, blocks, lagr_scan_levels, &scan, &actual))
+        lagr_scan_levels(0, blocks, 1, 0, 1, &scan);
+
+
+    *top = 0;
+    for (int b = 0; b < blocks; ++b)
+        if (scan.top[b] > *top) *top = scan.top[b];
+    int n = 0;
+    for (int b = 0; b < blocks; ++b) {
+        if (scan.top[b] != *top) continue;
+        uint64_t first, last;
+        lagr_reduction_bucket_bounds(cols, blocks, b, &first, &last);
+        /* Earlier winners never extend into an unread block. */
+        memmove(buffer + n, buffer + first, (size_t)scan.length[b] * sizeof(*buffer));
+        n += scan.length[b];
+    }
+    return n;
+}
+
 /*
 Deferred bucket-maintenance greedy: the same selection rule as the linked
 backend, but the doubly linked bucket chains are not maintained per
@@ -1237,22 +1319,28 @@ static void greedy_from_lagr_scores_deferred(
     while (covered < rows) {
         if (buffer_size <= 0) {
             /* rebuild: collect columns at the current maximum level */
-            top = 0;
-            for (int c = 0; c < cols; ++c) {
-                int lvl = (int)(levelstamp[c] >> 32);
-                if (lvl > top) top = lvl;
-            }
-            if (top <= 0) { /* no column can newly cover any row */
-                *sol_len = -1;
-                return;
-            }
-            int n = 0;
-            for (int c = 0; c < cols; ++c) {
-                if ((int)(levelstamp[c] >> 32) == top) {
-                    /* sort key: descending arrival stamp, then index */
-                    buffer[n++] =
-                        ((levelstamp[c] & UINT64_C(0xFFFFFFFF)) << 32) |
-                        (uint64_t)(uint32_t)c;
+            int n;
+            if (workspace->blocks > 1) {
+                n = lagr_gather_levels(levelstamp, buffer, cols, workspace->blocks, &top);
+                if (!n) { *sol_len = -1; return; }
+            } else {
+                top = 0;
+                for (int c = 0; c < cols; ++c) {
+                    int lvl = (int)(levelstamp[c] >> 32);
+                    if (lvl > top) top = lvl;
+                }
+                if (top <= 0) { /* no column can newly cover any row */
+                    *sol_len = -1;
+                    return;
+                }
+                n = 0;
+                for (int c = 0; c < cols; ++c) {
+                    if ((int)(levelstamp[c] >> 32) == top) {
+                        /* sort key: descending arrival stamp, then index */
+                        buffer[n++] =
+                            ((levelstamp[c] & UINT64_C(0xFFFFFFFF)) << 32) |
+                            (uint64_t)(uint32_t)c;
+                    }
                 }
             }
             qsort(
@@ -1378,17 +1466,12 @@ static double compute_reduced_and_lb(
     static _Thread_local ccubes_adaptive_team teams[65];
     unsigned key = 0;
     for (uint64_t work = lagr_incidence_work + (uint64_t)cols; work; work >>= 1) ++key;
-    int workers = lagr_run_reduction(cols, threads, lagr_reduced_worker, &reduced_ctx, &teams[key]);
+    reduced_ctx.plan = lagr_col_plan;
+    if (reduced_ctx.plan) atomic_store_explicit(&reduced_ctx.plan->next, 0, memory_order_relaxed);
+    int workers = lagr_run_reduction(bucket_count,
+        threads, lagr_reduced_worker, &reduced_ctx, &teams[key]);
     lagr_record_team(lagr_calibration_stats ? &lagr_calibration_stats->reduced_cost_teams
         : &lagr_last_stats.reduced_cost_teams, workers);
-    for (int bucket = 0; bucket < bucket_count; ++bucket) {
-        uint64_t first, last;
-        lagr_reduction_bucket_bounds(cols, bucket_count, bucket, &first, &last);
-        double neg = 0.0;
-        for (uint64_t col = first; col < last; ++col)
-            if (ls[col] < 0.0) neg += ls[col];
-        partials[bucket] = neg;
-    }
     for (int i = 0; i < bucket_count; ++i) {
         ZLB_neg += partials[i];
     }
@@ -2579,8 +2662,8 @@ typedef struct {
 typedef struct PolishSearch {
 #ifdef CCUBES_MPI_FALLBACK
     FallbackShare *share;
-    int shard, shards;
 #endif
+    int shard, shards;
     int rows;
     int **rowsCovered;
     int *rowsCoveredCount;
@@ -3315,7 +3398,6 @@ static bool polish_search_rec(
     int *candidates = search->cand_buf + (size_t)depth * (size_t)search->max_row_degree;
     for (int i = 0; i < count; ++i) candidates[i] = rank[i].col;
 
-#ifdef CCUBES_MPI_FALLBACK
     if (search->shards > 1 && count > 0) {
         /* All ranks in this group have the same prefix and candidate order.
            Split wide nodes round-robin. At narrow nodes a smaller group
@@ -3338,7 +3420,6 @@ static bool polish_search_rec(
         /* This node is the only child of each ancestor still shared with
            another rank. After returning, those ancestors restore the shard. */
     }
-#endif
     if (search->threads > 1 &&
         polish_parallel_branches(search, depth, covered, covered_mask, candidates, count, row_start)) {
         return search->found || search->aborted;
@@ -3357,7 +3438,7 @@ The single-cover search can share unvisited branches across workers.
 Returns the number of covers found; *aborted_out marks an incomplete search
 due to a resource limit.
 */
-static int lagr_bounded_cover_search(
+static int lagr_partition_search(
     int rows,
     int cols,
     int **rowsCovered,
@@ -3380,7 +3461,8 @@ static int lagr_bounded_cover_search(
     int threads,
     long extra_limit,
     IpcFallbackBudget *budget,
-    const LagrRootBound *proof
+    const LagrRootBound *proof,
+    int shard, int shards
 ) {
     if (aborted_out) *aborted_out = 0;
     if (nodes_out) *nodes_out = 0;
@@ -3426,8 +3508,10 @@ static int lagr_bounded_cover_search(
         .budget = budget,
 #ifdef CCUBES_MPI_FALLBACK
         .share = fallback_share,
-        .shard = fallback_share ? fallback_share->rank : 0,
-        .shards = fallback_share ? fallback_share->ranks : 1,
+        .shard = fallback_share ? fallback_share->rank : shard,
+        .shards = fallback_share ? fallback_share->ranks : shards,
+#else
+        .shard = shard, .shards = shards,
 #endif
         .rows = rows,
         .rowsCovered = rowsCovered,
@@ -3557,6 +3641,118 @@ cleanup:
     free(row_order);
 
     return search.found;
+}
+
+static int lagr_bounded_cover_search(
+    int rows,
+    int cols,
+    int **rowsCovered,
+    int *rowsCoveredCount,
+    int **colsCovering,
+    int *colsCoveringCount,
+    const double *lagr_score,
+    const double *weights,
+    const unsigned char *allowed,
+    const int *forced,
+    int forced_len,
+    int target_total,
+    long node_limit,
+    int want,
+    int *out,
+    int *out_lens,
+    int *aborted_out,
+    long *nodes_out,
+    uint64_t deadline_nanoseconds,
+    int threads,
+    long extra_limit,
+    IpcFallbackBudget *budget,
+    const LagrRootBound *proof
+) {
+    return lagr_partition_search(rows, cols, rowsCovered, rowsCoveredCount,
+        colsCovering, colsCoveringCount, lagr_score, weights, allowed, forced,
+        forced_len, target_total, node_limit, want, out, out_lens, aborted_out,
+        nodes_out, deadline_nanoseconds, threads, extra_limit, budget, proof, 0, 1);
+}
+
+/* Partition a fixed node allowance by logical rank, independently of the
+ * physical team. Each rank has its own search state and witness. */
+enum { LUT_MASTER_TASKS = 12, LUT_MASTER_NODES = 80000 };
+
+typedef struct {
+    int rows, cols, target, forced_len;
+    int **rows_covered, *sizes, **cols_covering, *degrees;
+    const int *forced;
+    const double *scores, *weights;
+    const LagrRootBound *proof;
+    long allowance;
+    int *answers;
+    struct {
+        long nodes;
+        int found, length, aborted;
+    } task[LUT_MASTER_TASKS];
+} LutMasterSearch;
+
+static void lut_master_range(uint64_t begin, uint64_t end, uint64_t stride,
+                             int worker, int workers, void *context) {
+    (void)worker;
+    (void)workers;
+    LutMasterSearch *p = context;
+    for (uint64_t i = begin; i < end; i += stride) {
+        long limit = p->allowance / LUT_MASTER_TASKS +
+                     ((int)i < p->allowance % LUT_MASTER_TASKS);
+        p->task[i].found = lagr_partition_search(
+            p->rows, p->cols, p->rows_covered, p->sizes, p->cols_covering,
+            p->degrees, p->scores, p->weights, NULL, p->forced, p->forced_len,
+            p->target, limit, 1, p->answers + i * p->target, &p->task[i].length,
+            &p->task[i].aborted, &p->task[i].nodes, 0, 1, 0, NULL, p->proof,
+            (int)i, LUT_MASTER_TASKS);
+    }
+}
+
+static int lut_master_search(LutMasterSearch *p, int workers, int *one,
+                             int *length, int *aborted, long *visited) {
+    /* Charge the serial probe before dividing the remaining nodes. */
+    long probe = p->allowance >= 32 * POLISH_NODE_BATCH ? p->allowance / 32 : 0;
+    if (p->allowance < LUT_MASTER_TASKS || p->target - p->forced_len <= 1)
+        probe = p->allowance;
+    if (probe) {
+        long used = 0;
+        int found = lagr_bounded_cover_search(
+            p->rows, p->cols, p->rows_covered, p->sizes, p->cols_covering,
+            p->degrees, p->scores, p->weights, NULL, p->forced, p->forced_len,
+            p->target, probe, 1, one, length, aborted, &used, 0, 1, 0, NULL, p->proof);
+        *visited += used;
+        lagr_last_stats.polish_probe_nodes += used;
+        p->allowance -= used;
+        if (found || !*aborted || used != probe || !p->allowance) return found;
+    }
+
+    p->answers = calloc((size_t)p->target, LUT_MASTER_TASKS * sizeof(int));
+    int actual = 0;
+    if (!p->answers || !ccubes_parallel_for_counted(
+            0, LUT_MASTER_TASKS, workers, false, lut_master_range, p, &actual)) {
+        free(p->answers);
+        *aborted = 1;
+        return 0;
+    }
+    if (actual > lagr_last_stats.polish_workers) lagr_last_stats.polish_workers = actual;
+
+    /* A witness wins in rank order. A negative answer requires every
+     * partition to finish, even if just one of them ran out of nodes. */
+    int winner = -1;
+    *aborted = 0;
+    for (int i = 0; i < LUT_MASTER_TASKS; ++i) {
+        *visited += p->task[i].nodes;
+        *aborted |= p->task[i].aborted;
+        if (p->task[i].found && winner < 0) winner = i;
+    }
+    if (winner >= 0) {
+        *aborted = 0;
+        *length = p->task[winner].length;
+        memcpy(one, p->answers + (size_t)winner * p->target, (size_t)*length * sizeof(int));
+    }
+    free(p->answers);
+    return winner >= 0;
 }
 
 /*
@@ -3722,7 +3918,7 @@ typedef struct {
     const PIChartView *chart;
     long limit, used;
     uint64_t deadline;
-    bool automatic;
+    bool automatic, fixed_work;
 } IpcFinishBudget;
 
 static IpcFinishBudget ipc_finish_budget(const PIChartView *chart, long effort_limit) {
@@ -3767,6 +3963,7 @@ static void lagr_bounded_finish(
 #ifdef CCUBES_MPI_FALLBACK
     distributed = shared && ccubes_mpi_fallback_ranks() > 1;
 #endif
+    const bool fixed_work = shared && shared->fixed_work;
     bool can_scale = shared && shared->automatic && !shared->deadline &&
         (distributed || bounded_workers > 1);
     if (shared) {
@@ -3934,7 +4131,8 @@ static void lagr_bounded_finish(
                         ? UINT64_C(4000000000) : UINT64_C(8000000000));
                     if (deadline_nanoseconds && deadline_nanoseconds < stop)
                         stop = deadline_nanoseconds;
-                    warm = ipc_chart_polish_open(polish_chart, warm_memory, stop, warm_workers);
+                    warm = ipc_chart_polish_open(polish_chart, warm_memory,
+                        fixed_work ? UINT64_MAX : stop, fixed_work ? 1 : warm_workers);
                 } else {
                     ++lagr_last_stats.polish_warm_fallbacks;
                 }
@@ -3975,7 +4173,18 @@ static void lagr_bounded_finish(
                 }
             }
 
-            if (!decided && visited_nodes < remaining_nodes &&
+            if (!decided && fixed_work && visited_nodes < remaining_nodes) {
+                LutMasterSearch search = {
+                    .rows = rows, .cols = cols, .target = target,
+                    .forced_len = forced_len, .forced = forced,
+                    .rows_covered = rowsCovered, .sizes = rowsCoveredCount,
+                    .cols_covering = core_covering, .degrees = core_counts,
+                    .scores = ls_best, .weights = weights, .proof = proof,
+                    .allowance = remaining_nodes - visited_nodes
+                };
+                n = lut_master_search(&search, bounded_workers, one, &found_len_one,
+                                      &aborted, &visited_nodes);
+            } else if (!decided && visited_nodes < remaining_nodes &&
                 (!deadline_nanoseconds || lagr_monotonic_nanoseconds() < deadline_nanoseconds)) {
                 long ordinary_nodes = 0;
                 long allowance = remaining_nodes - visited_nodes;
@@ -5032,6 +5241,73 @@ static void finish_repair_witness(
     if (*lower == *count) *reason = LAGR_STOP_OPTIMAL;
 }
 
+typedef struct {
+    int rows, cols;
+    int **rc, *nr, **cr, *nc;
+    const double *ls, *weights;
+    int *row_sol, *row_size, *greedy_sol, *greedy_size;
+    LagrangianWorkspace *workspace;
+    uint64_t row_ns, greedy_ns;
+    int workers;
+} LagrPair;
+
+static void lagr_pair_worker(uint64_t start, uint64_t end, uint64_t stride,
+                             int id, int size, void *data) {
+    (void)id;
+    LagrPair *p = data;
+    for (uint64_t task = start; task < end; task += stride) {
+        uint64_t before = lagr_monotonic_nanoseconds();
+        if (task == 1) {
+            LagrangianWorkspace scratch = *p->workspace;
+            if (scratch.extra_rows && scratch.extra_counts) {
+                scratch.row_covered = scratch.extra_rows;
+                scratch.cover_count = scratch.extra_counts;
+            }
+            heuristic_row_min_rc(p->rows, p->cols, p->rc, p->nr, p->cr, p->nc,
+                                 p->ls, p->weights, p->row_sol, p->row_size, &scratch);
+            p->row_ns = lagr_monotonic_nanoseconds() - before;
+            p->workers = size;
+        } else {
+            greedy_from_lagr_scores(p->rows, p->cols, p->rc, p->nr, p->cr, p->nc,
+                                    p->ls, p->weights, p->greedy_sol, p->greedy_size,
+                                    p->workspace);
+            p->greedy_ns = lagr_monotonic_nanoseconds() - before;
+        }
+    }
+}
+
+static uint64_t lagr_build_pair(LagrPair *pair, bool record) {
+    LagrangianWorkspace *ws = pair->workspace;
+    bool paired = false;
+    if (ws->extra_rows && ws->extra_counts) {
+#if defined(HAVE_PTHREAD)
+        if (lagr_team) {
+            /* Reserve the last worker for row minimum. Only the caller
+             * submits block scans, using the remaining prefix. */
+            LagrSlot *row = &lagr_team->slots[lagr_team->size - 1];
+            lagr_submit(row, lagr_pair_worker, pair, 2, 1, 2);
+            lagr_pair_worker(0, 1, 1, 0, 2, pair);
+            lagr_join_slot(row);
+            paired = true;
+        } else
+#endif
+        if (ws->blocks < 2)
+            paired = ccubes_parallel_for(0, 2, 2, false, lagr_pair_worker, pair);
+    }
+    if (!paired) {
+        lagr_pair_worker(1, 2, 1, 0, 1, pair);
+        lagr_pair_worker(0, 1, 1, 0, 1, pair);
+    }
+
+    if (record) {
+        /* Per-builder intervals can overlap. The caller measures elapsed
+         * time for the pair exactly once in heuristic_nanoseconds. */
+        lagr_last_stats.heuristic_row_min_nanoseconds += pair->row_ns;
+        lagr_last_stats.heuristic_greedy_nanoseconds += pair->greedy_ns;
+    }
+    return lagr_monotonic_nanoseconds();
+}
+
 static void solve_scp_lagrangian_config(
     int rows,
     int cols,
@@ -5341,6 +5617,26 @@ static void solve_scp_lagrangian_config(
     int iterations = 0;
     LagrangianStopReason stop_reason = LAGR_STOP_MAX_ITER;
 
+    int limit = loop_threads.columns > loop_threads.rows ? loop_threads.columns : loop_threads.rows;
+    if (limit > LAGRANGIAN_REDUCTION_BUCKET_LIMIT) limit = LAGRANGIAN_REDUCTION_BUCKET_LIMIT;
+    LagrTeam pool = {0};
+    lagr_team_start(&pool, limit);
+    LagrBuckets column_plan, row_plan;
+    if (limit > 1) {
+        lagr_plan_buckets(&column_plan, cols, rowsCoveredCount);
+        lagr_plan_buckets(&row_plan, rows, colsCoveringCount);
+        lagr_col_plan = &column_plan;
+        lagr_row_plan = &row_plan;
+        workspace.extra_rows = malloc((size_t)rows);
+        workspace.extra_counts = malloc((size_t)rows * sizeof(int));
+    }
+    int available = pool.size > 1 ? pool.size : limit;
+    if (workspace.extra_rows && workspace.extra_counts) {
+        available = pool.size > 1 ? pool.size - 1 : 1;
+    }
+    /* Amortize each dispatch over at least 4096 columns per lane. */
+    workspace.blocks = cols / 4096 < available ? cols / 4096 : available;
+
     /* Initial heuristics with current ls (computed from t) */
     uint64_t component_started = lagr_monotonic_nanoseconds();
     double initialZLB = compute_reduced_and_lb(
@@ -5364,37 +5660,13 @@ static void solve_scp_lagrangian_config(
     int sol_size = -1, sol_size2 = -1;
     component_started = lagr_monotonic_nanoseconds();
 
-    heuristic_row_min_rc(
-        rows,
-        cols,
-        rowsCovered,
-        rowsCoveredCount,
-        colsCovering,
-        colsCoveringCount,
-        ls,
-        weights,
-        sol_tmp,
-        &sol_size,
-        &workspace
-    );
-
-    const uint64_t greedy_started = lagr_monotonic_nanoseconds();
-    greedy_from_lagr_scores(
-        rows,
-        cols,
-        rowsCovered,
-        rowsCoveredCount,
-        colsCovering,
-        colsCoveringCount,
-        ls,
-        weights,
-        sol_tmp2,
-        &sol_size2,
-        &workspace
-    );
-    const uint64_t greedy_finished = lagr_monotonic_nanoseconds();
-    lagr_last_stats.heuristic_row_min_nanoseconds += greedy_started - component_started;
-    lagr_last_stats.heuristic_greedy_nanoseconds += greedy_finished - greedy_started;
+    LagrPair pair = {
+        .rows = rows, .cols = cols, .rc = rowsCovered, .nr = rowsCoveredCount,
+        .cr = colsCovering, .nc = colsCoveringCount, .ls = ls, .weights = weights,
+        .row_sol = sol_tmp, .row_size = &sol_size, .greedy_sol = sol_tmp2,
+        .greedy_size = &sol_size2, .workspace = &workspace
+    };
+    const uint64_t greedy_finished = lagr_build_pair(&pair, true);
 
     /* Optional deeper search: disabled by default */
     if (local_passes > 0 && (sol_size > 0 || sol_size2 > 0)) {
@@ -5467,7 +5739,10 @@ static void solve_scp_lagrangian_config(
 
     int have_initial = initial_solution != NULL && initial_solmin > 0 && initial_solmin <= cols;
 
+
     if (sol_size == -1 && sol_size2 == -1 && !have_initial) {
+        lagr_team_finish(&pool);
+        lagr_col_plan = lagr_row_plan = NULL;
         free(t);
         free(t_best);
         free(ls);
@@ -5605,37 +5880,7 @@ static void solve_scp_lagrangian_config(
             const int primal_ub_before = bestTerms;
             primal_ub_recurring_calls++;
             component_started = lagr_monotonic_nanoseconds();
-            heuristic_row_min_rc(
-                rows,
-                cols,
-                rowsCovered,
-                rowsCoveredCount,
-                colsCovering,
-                colsCoveringCount,
-                ls,
-                weights,
-                sol_tmp,
-                &sol_size,
-                &workspace
-            );
-
-            const uint64_t greedy_started = lagr_monotonic_nanoseconds();
-            greedy_from_lagr_scores(
-                rows,
-                cols,
-                rowsCovered,
-                rowsCoveredCount,
-                colsCovering,
-                colsCoveringCount,
-                ls,
-                weights,
-                sol_tmp2,
-                &sol_size2,
-                &workspace
-            );
-            const uint64_t greedy_finished = lagr_monotonic_nanoseconds();
-            lagr_last_stats.heuristic_row_min_nanoseconds += greedy_started - component_started;
-            lagr_last_stats.heuristic_greedy_nanoseconds += greedy_finished - greedy_started;
+            lagr_build_pair(&pair, true);
 
             bool found_new_best = false;
             double candW1 = (sol_size != -1) ? solution_total_weight(sol_tmp, sol_size, weights) : -DBL_MAX;
@@ -5843,33 +6088,7 @@ static void solve_scp_lagrangian_config(
         ) {
             stop_reason = updated ? LAGR_STOP_STEP_MIN : LAGR_STOP_NO_UPDATE;
             /* final refresh */
-            heuristic_row_min_rc(
-                rows,
-                cols,
-                rowsCovered,
-                rowsCoveredCount,
-                colsCovering,
-                colsCoveringCount,
-                ls,
-                weights,
-                sol_tmp,
-                &sol_size,
-                &workspace
-            );
-
-            greedy_from_lagr_scores(
-                rows,
-                cols,
-                rowsCovered,
-                rowsCoveredCount,
-                colsCovering,
-                colsCoveringCount,
-                ls,
-                weights,
-                sol_tmp2,
-                &sol_size2,
-                &workspace
-            );
+            lagr_build_pair(&pair, false);
 
             bool found_new_best = false;
             double candW1 = (sol_size != -1) ? solution_total_weight(sol_tmp, sol_size, weights) : -DBL_MAX;
@@ -5972,6 +6191,8 @@ static void solve_scp_lagrangian_config(
             primal_ub_longest_improvement_gap = trailing_gap;
         }
     }
+    lagr_team_finish(&pool);
+    lagr_col_plan = lagr_row_plan = NULL;
     lagr_last_stats.primal_ub_loop_final = bestTerms;
     lagr_last_stats.primal_ub_recurring_calls =
         primal_ub_recurring_calls;
@@ -6135,6 +6356,8 @@ static void solve_scp_lagrangian_config(
     free(bundle_state.cut_slacks);
 }
 
+typedef enum { LAGR_STANDARD, LAGR_NATIVE, LAGR_LUT_SEED } LagrFinish;
+
 static void solve_scp_lagrangian_with_deadline(
     const PIChartView *chart,
     const double weights[],
@@ -6150,7 +6373,7 @@ static void solve_scp_lagrangian_with_deadline(
     int polish_incumbent_cardinality,
     const double *initial_multipliers,
     uint64_t deadline_nanoseconds,
-    bool native_ipc,
+    LagrFinish finish,
     int bounded_workers,
     const RepairFinish *repair
 ) {
@@ -6298,6 +6521,7 @@ static void solve_scp_lagrangian_with_deadline(
     LagrangianConfig baseline;
     lagr_config_for_effort(&baseline, effort_level);
     baseline.repair = repair;
+    const bool native_ipc = finish != LAGR_STANDARD;
     baseline.adaptive_finish = baseline.adaptive_finish && !native_ipc;
     baseline.bounded_workers = (native_ipc || baseline.adaptive_finish) ? ccubes_thread_count() : bounded_workers;
     if (native_ipc) baseline.polish_chart = chart;
@@ -6308,7 +6532,9 @@ static void solve_scp_lagrangian_with_deadline(
     );
     IpcFinishBudget shared = {0};
     if (native_ipc) {
-        shared = ipc_finish_budget(chart, baseline.polish_node_limit);
+        shared = finish == LAGR_LUT_SEED
+            ? (IpcFinishBudget){.chart = chart, .limit = LUT_MASTER_NODES, .fixed_work = true}
+            : ipc_finish_budget(chart, baseline.polish_node_limit);
         baseline.ipc_budget = &shared;
     }
     int portfolio_enabled = baseline.portfolio_enabled;
@@ -6751,6 +6977,18 @@ cleanup:
     );
 }
 
+void solve_scp_lagrangian_lut_seed(
+    const PIChartView *chart, const double *weights, int *solution, int *solmin,
+    int effort_level, const int *initial_solution, int initial_solmin,
+    double *row_multipliers, const int *polish_incumbent,
+    int polish_incumbent_cardinality, const double *initial_multipliers
+) {
+    solve_scp_lagrangian_with_deadline(
+        chart, weights, solution, solmin, effort_level, initial_solution, initial_solmin,
+        false, row_multipliers, chart->rows, polish_incumbent, polish_incumbent_cardinality,
+        initial_multipliers, 0, LAGR_LUT_SEED, 1, NULL);
+}
+
 void solve_scp_lagrangian_with_multipliers_and_polish_incumbent(
     const PIChartView *chart,
     const double weights[],
@@ -6781,7 +7019,7 @@ void solve_scp_lagrangian_with_multipliers_and_polish_incumbent(
         polish_incumbent_cardinality,
         initial_multipliers,
         0,
-        true,
+        LAGR_NATIVE,
         1,
         NULL
     );
@@ -6815,7 +7053,7 @@ void solve_scp_lagrangian_with_multipliers(
         0,
         initial_multipliers,
         0,
-        false,
+        LAGR_STANDARD,
         1,
         NULL
     );
@@ -6859,7 +7097,7 @@ void solve_scp_lagrangian_repair(
         repair.seed_count = incumbent_count;
     solve_scp_lagrangian_with_deadline(
         chart, weights, solution, solmin, 0, NULL, 0, false, NULL, 0, NULL, 0, NULL,
-        deadline_nanoseconds, false, ccubes_thread_count(), literal_counts ? &repair : NULL
+        deadline_nanoseconds, LAGR_STANDARD, ccubes_thread_count(), literal_counts ? &repair : NULL
     );
 }
 
@@ -6889,7 +7127,7 @@ void solve_scp_lagrangian_until(
         0,
         NULL,
         deadline_nanoseconds,
-        false,
+        LAGR_STANDARD,
         ccubes_thread_count(),
         NULL
     );

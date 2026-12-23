@@ -237,7 +237,8 @@ bool prepare_off_compat_masks(
 
 void write_pla_file(
     const char *filename,
-    PIstorage *PInfo
+    PIstorage *PInfo,
+    bool single_output
 );
 
 void cleanup(

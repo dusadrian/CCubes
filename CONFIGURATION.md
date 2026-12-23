@@ -43,6 +43,8 @@ The writer uses checkpoint version 11. The reader accepts versions 8 through 11.
 
 For the ordinary hybrid solver, effort 2 starts each smaller-cover search serially. For hard targets, one worker retains the original search order and node allowance while the others share a separate node allowance of the same size. Both allowances carry across successive targets within each profile. The team needs at least three workers and its size follows `--threads`, the remaining search budget, and worker scratch space. Equal-size pool enumeration runs separately. At debug level 1, `finish_nodes` and `finish_extra_nodes` report the work in the two allowances. `finish_workers` reports the largest team used and `finish_active_workers` counts workers that expanded a node or found a cover in a search. When multiple workers find valid covers, the first one accepted supplies the witness.
 
+`--ipc-wall-time SECONDS` gives native multi-output binary IPC a shared elapsed target. It schedules varying outputs concurrently, then applies parallel joint rounds within the remaining time. Use a single process and set `--threads` to its CPU allocation. This is a soft target. Validation and emission can take additional time.
+
 ## Native IPC repair and parallel search
 
 Standard and fast IPC divide default recovery work among workers. The

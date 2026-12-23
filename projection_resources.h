@@ -4,6 +4,24 @@
 #include "ccubes_threads.h"
 #include <stdlib.h>
 
+/* One increment across the active outputs, not a limit on the live chart.
+ * Keep the paper increment when it fits. Always allow one more PI. */
+static inline int projection_chart_growth(uint64_t slot_bytes, uint64_t budget) {
+    if (!slot_bytes) return 1;
+    uint64_t columns = budget / slot_bytes;
+    return columns > 32768 ? 32768 : columns ? (int)columns : 1;
+}
+
+/* The measured configuration multiplied the existing minimum block by 32.
+ * Automatic teams set their own cadence. Keep the shorter polling interval
+ * for proofs, hard stops and imminent periodic saves. */
+static inline uint64_t projection_batch_limit(int ranks, int threads, bool bulk) {
+    uint64_t wave = (uint64_t)ranks * (uint64_t)threads;
+    if (wave < 32) wave = 32;
+    if (!bulk || ranks == 1) return wave;
+    return wave > UINT64_MAX / 32 ? UINT64_MAX : 32 * wave;
+}
+
 /* A scheduler may grant a smaller team than the OS affinity mask on a
  * cluster without task binding. Respect both limits in automatic mode. */
 static inline int projection_thread_limit(int available) {

@@ -191,6 +191,7 @@ struct WeightedPriceWorker {
     WeightedMMCSPriceBatch local_batch;
 
     BoundedMMCSStats search_stats;
+    uint64_t node_limit;
     WeightedMMCSPriceTelemetry telemetry;
     WeightedPriceContext price;
     WeightedMMCSPriceStatus status;
@@ -207,6 +208,8 @@ struct WeightedPriceWorker {
 struct WeightedParallelContext {
     WeightedPriceWorker *workers;
     atomic_int next_anchor;
+    atomic_int next_task;
+    int first_anchor;
     atomic_int stop_status;
     atomic_int completed_anchors;
     atomic_int waiting_workers;
@@ -1337,6 +1340,11 @@ static bool collect_weighted_price(
     uint64_t started = context->collect_timing
         ? monotonic_nanoseconds()
         : 0;
+    if (context->prepared->polarity) {
+        for (int i = 0; i < count; ++i)
+            if (context->anchor[vertices[i]] != context->prepared->polarity[vertices[i]])
+                return true;
+    }
     double weight = 0.0;
     int coverage_words = context->pi->pichart_words;
     int coverage_cov_bits = context->pi->cov_bits;
@@ -2771,7 +2779,7 @@ static void weighted_price_anchor_search(
         .price_worker = worker->parallel->share_subtrees ? worker : NULL,
         .stats = &worker->search_stats,
         .telemetry = worker->collect_timing ? telemetry : NULL,
-        .node_limit = 0,
+        .node_limit = worker->node_limit,
         .deadline_nanoseconds = deadline_nanoseconds,
         .disable_cover_bound = worker->disable_cover_bound,
         .limit_reached = false,
@@ -2866,6 +2874,31 @@ static bool weighted_price_wait_for_subtree(WeightedPriceWorker *worker) {
         atomic_load_explicit(&parallel->stop_status, memory_order_relaxed) == WEIGHTED_MMCS_PRICE_OK;
     ccubes_condition_unlock(&parallel->work_changed);
     return assigned;
+}
+
+/* A task owns the incumbent, pruning threshold, scratch and candidate
+ * batch for its sequence. No peer can claim a subtree or stop this task.
+ * Only whole tasks are dispatched dynamically. */
+static void weighted_fixed_task_range(uint64_t begin, uint64_t end, uint64_t stride,
+                             int id, int team, void *data) {
+    (void)begin; (void)end; (void)stride; (void)id; (void)team;
+    WeightedParallelContext *p = data;
+    for (;;) {
+        int task = atomic_fetch_add_explicit(&p->next_task, 1, memory_order_relaxed);
+        if (task >= p->worker_count) break;
+        WeightedPriceWorker *w = &p->workers[task];
+        w->parallel = p;
+        for (int64_t row = (int64_t)p->first_anchor + task;
+             row < p->anchor_count; row += p->worker_count) {
+            if (w->search_stats.search_nodes >= w->node_limit) {
+                w->status = WEIGHTED_MMCS_PRICE_LIMIT_REACHED;
+                break;
+            }
+            weighted_price_search_anchor(w, (int)row, 0, NULL);
+            if (w->status != WEIGHTED_MMCS_PRICE_OK) break;
+            ++w->anchors_completed;
+        }
+    }
 }
 
 static void weighted_price_worker_range(
@@ -3188,7 +3221,17 @@ WeightedMMCSPriceStatus bounded_mmcs_price_output_batch_prepared(
         if (memory_threads < 2) nthreads = 1;
         else if ((uint64_t)nthreads > memory_threads) nthreads = (int)memory_threads;
     }
-    result->effective_threads = nthreads;
+    const int physical_threads = nthreads;
+    const bool fixed = options && options->logical_tasks > 0;
+    if (fixed) {
+        if (!options->nodes_per_task || options->deadline_nanoseconds)
+            return WEIGHTED_MMCS_PRICE_INVALID;
+        /* Never silently change the decomposition under memory pressure. */
+        if (worker_budget && worker_budget / estimated_worker_bytes < (uint64_t)options->logical_tasks)
+            return WEIGHTED_MMCS_PRICE_OUT_OF_MEMORY;
+        nthreads = options->logical_tasks;
+    }
+    result->effective_threads = physical_threads;
     result->estimated_bytes_per_worker = estimated_worker_bytes;
     bool collect_timing = options && options->collect_timing;
     uint64_t pricing_call_started = collect_timing
@@ -3261,18 +3304,17 @@ WeightedMMCSPriceStatus bounded_mmcs_price_output_batch_prepared(
     atomic_init(&parallel.stop_status, WEIGHTED_MMCS_PRICE_OK);
     atomic_init(&parallel.completed_anchors, anchor_begin);
     atomic_init(&parallel.waiting_workers, 0);
-    void *subtree_storage = weighted_price_init_sharing(
+    atomic_init(&parallel.next_task, 0);
+    parallel.first_anchor = anchor_begin;
+    if (fixed)
+        for (int i = 0; i < nthreads; ++i) workers[i].node_limit = options->nodes_per_task;
+    void *subtree_storage = fixed ? NULL : weighted_price_init_sharing(
         &parallel, worker_budget, &result->estimated_bytes_per_worker
     );
     WeightedMMCSPriceStatus status = WEIGHTED_MMCS_PRICE_OK;
-    if (!ccubes_parallel_for(
-        0,
-        (uint64_t)nthreads,
-        nthreads,
-        false,
-        weighted_price_worker_range,
-        &parallel
-    )) {
+    if (!ccubes_parallel_for_counted(0, (uint64_t)nthreads, physical_threads, false,
+        fixed ? weighted_fixed_task_range : weighted_price_worker_range, &parallel,
+        &result->effective_threads)) {
         status = WEIGHTED_MMCS_PRICE_OUT_OF_MEMORY;
     }
     if (parallel.share_subtrees) {
@@ -3289,7 +3331,9 @@ WeightedMMCSPriceStatus bounded_mmcs_price_output_batch_prepared(
     );
     if (assigned_anchors < 0) assigned_anchors = 0;
     if (assigned_anchors > anchor_count) assigned_anchors = anchor_count;
-    int earliest_unfinished = assigned_anchors;
+    /* A partial interleaved sweep has no single completed prefix.
+     * Retain the whole suffix bound unless every task finished. */
+    int earliest_unfinished = fixed ? anchor_count : assigned_anchors;
 
     int best_worker = -1;
     for (int worker = 0; worker < nthreads; ++worker) {
@@ -3302,6 +3346,8 @@ WeightedMMCSPriceStatus bounded_mmcs_price_output_batch_prepared(
         ) {
             status = workers[worker].status;
         }
+        if (fixed && workers[worker].status != WEIGHTED_MMCS_PRICE_OK)
+            earliest_unfinished = anchor_begin;
         result->search_nodes +=
             workers[worker].search_stats.search_nodes;
         result->anchors_completed += workers[worker].anchors_completed;

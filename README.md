@@ -30,6 +30,43 @@ For binary point inputs, both ordinary and IPC runs finish multi-output minimiza
 
 The joint objective minimizes distinct products first, then input literals counted once per product, then output connections. An individual output may use more cubes when that improves the merged PLA. Runs with `--certify`, `--certify-systematic` or systematic SAT overlap keep every scalar count unchanged. These scalar proofs do not establish a joint minimum. The joint pass is heuristic and keeps the best verified cover within its work and memory budgets and a soft limit of ten additional seconds (shortened by a smaller IPC time target). `CCUBES_ORDINARY_JOINT` and `CCUBES_IPC_JOINT` compare the merged scalar solution with the final product and input literal counts. The final PLA and `CCUBES_COVER_RESULT` reflect the selected cover.
 
+### Joint refinement and independent outputs
+
+The default is multi-output minimization. Use `--single-output` on either route to optimize each output independently. Each emitted product then drives exactly one output. Identical input patterns on different outputs appear on separate lines and count separately in `.p`. This option is incompatible with `--pool` and `--weights sharing`.
+
+On binary point inputs, both routes also try redistributing the ON points that depend on a product among up to ten other products. Each recipient can change its literals while retaining the points that still depend on it. The search may instead shorten the original product after a partial transfer. It removes redundant connections, checks every specified output bit and installs only a strict improvement under the joint objective. `CCUBES_JOINT_REDISTRIBUTION` reports accepted changes.
+
+The solver builds the point table, literal columns and OFF index once per redistribution. Each trial has private coverage counters, temporary masks and candidate products. The shared index is charged once against the memory budget before the solver divides the remainder among trials. `CCUBES_JOINT_POINTS` reports the index size, setup time and number of opening trials.
+
+By default the solver follows the initial redistribution with parallel rounds. Each trial starts from the same accepted cover and checks the original care points. A follow-up trial may spend up to two additional literals on a partial transfer during its first phase. Its second phase requires partial transfers to maintain or reduce literal cost. Both phases include literal polishing.
+
+Every second round, one trial restarts the initial polishing and deletion search from the current best cover. Other trials continue exploring different transfer orders. The solver skips a repeated deterministic restart if the cover has stayed unchanged since the previous restart. With `--threads 1`, a restart occupies the entire round. Thread count, product count and memory limit concurrency.
+
+For native multi-output binary point IPC with up to 1,024 inputs and outputs, the default joint search has no elapsed limit. The initial scalar searches and opening trials can run concurrently within each stage. Each round starts all workers from the current best cover. A strict improvement in products, then input literals, then connections resets the stall count. Three consecutive unsuccessful rounds end the search by default. Set `--ipc-stall-rounds N` to change that threshold. An optional `--ipc-wall-time` stops the search sooner if its deadline arrives. Stagnation does not prove optimality. `CCUBES_JOINT_ROUND` reports the worker count, the winning trial, the restart trial and the number of consecutive unsuccessful rounds. Trial indices start at zero. A value of `-1` means no winner or no restart, respectively.
+
+For a shared elapsed target use `./ccubes --route ipc --threads 32 --ipc-wall-time 300 source.pla result.pla`. This optional mode uses one process for native multi-output binary points. It reserves up to four seconds for final checks and output and targets one eighth of the remaining search time for concurrent scalar searches. The initial redistribution has a target of one sixth of the time left after preparing the care table. Trial zero runs the original polishing and deletion strategy. Other opening trials start with polishing and use different orders for relaxed transfers. The best verified cover seeds the parallel follow-up rounds until the shared deadline or the stall limit. It uses timed local search and omits dedicated exact pricing and secondary starts. It cannot be combined with separate per-output time targets, global bounds or independent output mode. Input preparation, completing an in-progress solver operation, validation and writing the PLA can exceed a short target. Use an external timer when a hard cutoff is required.
+
+Ordinary redistribution retains its 90-second soft limit. Fast IPC keeps its three-second redistribution target unless a shared deadline applies. The initial search and each restart run up to 16 passes each. Follow-up trials run up to three passes in the first phase and six in the second. Fast mode limits each phase and each initial or restarted search to one pass. Validation and publication can add time. Certified runs that preserve scalar counts, symbolic inputs and problems exceeding 1,024 inputs or outputs keep their existing finishing steps. Exhausting scratch memory leaves the prior cover intact.
+
+### Optional joint portfolio
+
+Add `--ipc-portfolio 1` to a regular native multi-output point IPC run. Without the switch the existing search is unchanged.
+
+The eight slot counts in `CCUBES_JOINT_PORTFOLIO` correspond in order to relaxed transfer, deletion, aggressive transfer, equal-cost literal replacement, high sharing first, low sharing first, longer transfer chains and randomized perturbation followed by repair. With 64 trials the first allocation is eight each. The coordinator discounts previous attempts and wins by a factor of 0.75 per round. Extra slots favor high win rates with smoothing. The regular deterministic restart still takes the final slot when due.
+
+After choosing the best improving trial, the coordinator tries combining it with the best other improving candidate from each method, subject to time and memory. It pools the geometries, drops redundant products and attachments, validates against the original care points and accepts only strict improvements over the current winner. `CCUBES_JOINT_MERGE` reports the winning method, combinations tried and improvements. A contributing donor earns half credit. Allocation history resets on resume.
+
+### Automatic joint checkpoints
+
+A regular native multi-output point run saves the seed and each completed round in `DEST.checkpoint.pla`. One coordinator publishes a complete best cover by replacing a sibling temporary file atomically. `--ipc-checkpoint-rounds 5` also saves `DEST.round-000005.pla`, `DEST.round-000010.pla` and subsequent multiples of five, even when the best cover is unchanged. The opening is round zero. Use a separate destination for each experiment.
+
+```sh
+./ccubes --route ipc --threads 64 --ipc-checkpoint-rounds 5 original.pla result.pla
+./ccubes --route ipc --threads 64 --ipc-resume result.pla.checkpoint.pla original.pla continued.pla
+```
+
+Resume validates every saved attachment and all required points against the original PLA. It continues at the stored next round, with fresh stall and restart counters. In-flight trials and scalar search state are discarded. An optional elapsed target starts anew. These PLA checkpoints are separate from ordinary projection checkpoints.
+
 Finding a minimum cover of the PI chart is NP-hard. The `--solver=gurobi` option delegates this boundary problem to the Gurobi optimizer. For compilation, Gurobi's path is configured in the Makefile and may need to be adjusted for the local installation and operating system. At runtime, Gurobi searches for a valid license; academic licences are available from Gurobi.
 
 The default `--solver=hybrid` option selects CCubes's own bundled hybrid covering solver. It combines dominance presolve, Lagrangian bounds and reduced-cost fixing, and a bounded branch-and-bound search of the remaining core. The effort levels `--effort=0` to `--effort=2` trade time for stronger bounds within fixed search budgets. The hybrid solver may prove optimality when its lower and upper bounds meet, but exactness is not guaranteed on every run; use `--solver=gurobi` with Gurobi when a proven minimum boundary cover is required.
@@ -77,6 +114,67 @@ Compile the binary according to your system using `make`, with various options a
 
 The destination .pla file is optional. If not specified, the result uses the input basename prefixed by `ccubes_` for ordinary runs or `progressive_` for IPC.
 
+## LUT network synthesis
+
+```sh
+./ccubes --lut source.pla result.blif
+./ccubes --lut 4 source.pla result4.blif
+```
+
+Use `--lut [K]` to synthesize and optimize a BLIF network. K sets the maximum number of inputs per LUT and ranges from 4 to 8. The default is 6, so `--lut`, `--lut 6` and `--lut=6` are equivalent. Use `--threads N` to set the team size. Each new run saves checkpoints beside the BLIF in `DEST.lut-state`, adding a numeric suffix if needed. Ordinary IPC commands still emit PLA files.
+
+Use explicit binary input points with `.type fr`. An output dash leaves that bit unconstrained. Missing points are free. Duplicates must agree on the specified bits. The network preserves the input and output order and uses supplied labels when present. For unlabeled ports it generates positional names. The current mode rejects dashed input patterns and additional PLA directives such as `.phase`.
+
+For each output the solver first tries a single LUT, then a child LUT feeding a parent with up to K − 1 primary inputs. Opposite labels at the same parent address must yield different child values. A two-coloring of the corresponding address graph supplies the child truth table.
+
+For outputs that still need a network, one team builds and polishes each IPC cover in turn. BG then refines the covers jointly, keeping the direct solutions fixed. This can take longer than independent synthesis. The final network must pass simulation of every specified bit and a fan-in check before publication.
+
+Packing tries both direct wiring and shared conjunctions of two to four signed inputs. A subset search partitions blocks of at most 16 literals and reprices factors by estimated reuse. A gate can combine several products if their union uses at most K signals. Spare pins can absorb partial sums.
+
+The searches are heuristic. Single-LUT support enumeration uses pair masks for at most 64 inputs and 160 points per output. Larger problems use greedy projections with restarts. The two-LUT trial uses at most 512 points. A missed support does not prove infeasibility. Native node counts do not predict the result of resynthesis by an external mapper.
+
+### BG optimization
+
+The first step (B) tries to find a polarity for each varying input of the current output. Opposite labels at adjacent points force directions. A regularized logistic fit proposes any remaining directions. The fit only suggests signs. For each ON point, the algorithm checks that the conjunction of all its matching preferred literals excludes every OFF point. This certifies a unate completion on the observations, including tables with unspecified bits. The check can miss other valid orientations. A conflict, failed check or fit outside the resource limits (128 varying inputs and a bounded workspace) leaves IPC unrestricted. The restriction applies to seed construction, pricing and polishing. Subsequent refinement can use either sign.
+
+For each IPC seed, the bounded master search shares 80,000 nodes across targets. It charges warm search and a serial probe to the same budget, divides remaining work among 12 logical tasks and takes the first successful task in rank order. Private-row pricing also uses 12 logical tasks with up to 2,048 search nodes each. The thread setting limits how many tasks can run at once. These budgets replace timing-dependent stopping in the LUT seed search. Ordinary IPC retains its existing policy.
+
+The first complete ordinary pricing batch that adds no column triggers one extra search before expansion. It considers up to 32,768 pairs of positively priced ON rows in decreasing order of combined price. It skips pairs already covered together and pairs whose common permitted literals cannot exclude every OFF row. Up to 64 greedy starts must cover both rows of their pair. Recovery and literal polishing use the resulting chart. These are search limits, with no guarantee of an optimal cover or a particular mapped area.
+
+The initial IPC search still seeks a small product cover. The new search retains the IPC columns (up to 64 MiB of patterns per scalar solve), adds new conjunctions targeting the ON observations that would lose their last provider, and solves the chart again using literal costs and reuse discounts. The scalar recovery tries both fresh covers and one- and two-column exchanges. Every accepted scalar change strictly reduces W + F. W counts each product's literals once per attached output. F counts signed literal occurrences after deterministic factoring within each output. The extractor repeatedly selects the largest saving among common signed divisors of up to four literals, with a bounded window on wide terms and a recursion limit of 32.
+
+In joint refinement the primary objective is W + F. The second step (G) breaks ties by minimizing repeated pairs of signed literals across outputs. If a pair occurs together in products of d distinct outputs, its contribution is max(d − 1, 0). Multiple occurrences in a single output count once. Direct outputs participate even though their expressions stay fixed. The remaining tie breakers are estimated AIG mapping area, packed node count and distinct product count. An exact tie preserves the earlier choice. Lower scores do not guarantee lower mapped area.
+
+Each sweep tries a joint transfer and local edits on the current design. All accepted changes must preserve every specified bit. A new record of at least one part in a thousand in either W + F or estimated area resets the stall count. After one weak sweep, the solver can focus on productive outputs and neighbors affected by factor changes. A restricted sweep requires a full check before stopping. A full sweep without an accepted edit or a full sweep reaching two consecutive weak results ends refinement.
+
+### Checkpoints, replay and MPI
+
+Resume and replay default to K = 6. For any other width, specify the original width with `--lut K`.
+
+Use the directory reported by `LUT_RUN`. Five-minute snapshots are serviced at safe points. A long output or transfer can delay a snapshot. Checkpoints contain the seed, ordered charts, committed edits, random generator and stopping state as applicable. Preserve the directory as a unit.
+
+```sh
+./ccubes --lut-resume result.blif.lut-state --threads 8 source.pla continued.blif
+./ccubes --lut-replay result.blif.lut-state --threads 8 source.pla replay.blif
+```
+
+Resume requires the original input bytes, K, executable, rank count and team size. It checks both rolling generations and uses the latest intact state. A finished run can emit its network again. Replay starts in a fresh directory from the frozen post-IPC baseline. It skips direct synthesis and seed generation and permits another executable or team. Replay timings exclude initialization.
+
+Integrated synthesis processes one unresolved output at a time, sharing the work across the requested team. In a Discovery MPI build, ranks divide pricing for the same output and cooperate in eligible recovery steps. Rank zero owns the checkpoints, verifies the result and performs post-IPC refinement using its local workers. Other ranks wait during that phase. The build uses C++17 and CommonCrypto on macOS or OpenSSL development headers and libcrypto on Linux.
+
+### Optional ABC selection
+
+After native synthesis, use Python 3 and Berkeley ABC to compare the final two completed refinement rounds. This step is optional. The solver and its native BLIF need neither dependency.
+
+```sh
+./ccubes --lut --threads 8 source.pla result.blif
+python3 scripts/select_lut.py --abc /path/to/abc --jobs 2 source.pla result.blif.lut-state selected
+```
+
+Use the state directory printed in the run log and a new output directory. The selector checks the source digest, terminal state and round files. It reads K from the completed checkpoint and maps each distinct cover once using that width in all 40 ABC passes. For K = 6 the selector uses the original `scripts/lut6.abc` file byte-for-byte. For other widths it changes only the `-K` arguments in the generated script. The selector checks that every mapped LUT has at most K inputs and records K as `lut_size` in `selection.json`. One refinement round provides a single candidate. A direct-only design supplies its final cover. The default is one ABC process. With `--jobs 2`, two distinct covers can run concurrently, each with a single OpenMP thread.
+
+The selector verifies both PLAs and mapped networks against every specified output bit, retaining duplicate observations. It compares mapped node count, then depth, then prefers the later round. A failed comparison publishes no selection. The selected directory contains `cover.pla`, `mapped.blif`, `selection.json` and the individual mapping records. The normalized PLA omits labels. The JSON records the original labels and ABC ports in the same positional order, along with input, executable, script and result digests. The original state and native BLIF remain intact.
+
 ## Distributed IPC pricing
 
 For IPC, build with `make ccubes CC=mpicc FP_FLAGS=-DCCUBES_DISCOVERY_MPI`. Run one process per node, for example `mpirun -np 2 ./ccubes --route ipc --threads 64 input.pla result.pla`. The coordinator distributes untimed greedy candidate construction and the roots of exact pricing searches. It merges the candidate batches, solves the cover and coordinates recovery. Each process uses its own thread and worker-memory allowance. A timed search can return a different feasible cover with a different number of nodes.
@@ -101,6 +199,10 @@ Build with an MPI compiler wrapper and run one process per node. Give each proce
 make ccubes CC=mpicc FP_FLAGS=-DCCUBES_SYSTEMATIC_MPI
 mpirun -np 2 ./ccubes --route e0 --deterministic --threads 64 input.pla result.pla
 ```
+
+For fixed multi-rank teams with periodic checkpoints, the normal batch limit is `32 × max(32, ranks × threads)` combinations. At 16 ranks with 64 threads each, this gives 32,768 combinations between synchronization points. Within 50 ms of a checkpoint deadline the coordinator switches to the shorter polling interval. Hard stops and overlapping proofs retain short batches. A fixed run without checkpoints or overlap processes the rest of each level in one dispatch. Automatic teams keep their adaptive block policy.
+
+A full MPI worker chart grows by up to 32,768 PIs. The solver sums the bytes per PI across active outputs and budgets one increment at up to 256 MiB per rank, subject to one sixteenth of its detected memory share and any reported Slurm memory allocation. Very wide charts can grow by as little as one PI. This bounds spare capacity for growth. Live charts, temporary copies and the covering solver require additional memory. The initial reservation, MPI collection and single-rank policy are unchanged. Use `--debug 1` to inspect `CCUBES_PI_GROWTH` and `CCUBES_PI_BATCH`.
 
 A saved projection checkpoint can resume with a different number of processes. On a fresh binary-point run, the optional `--systematic-sat-overlap SECONDS` reserves one coordinator core for checked SAT after a plateau. Its per-output time allowance includes time spent waiting. Use it with at least two ranks and two coordinator cores. Pooling, checkpointing and `--certify-systematic` each require a separate run.
 
@@ -140,6 +242,10 @@ Arguments with values accept either `--name VALUE` or `--name=VALUE`. A dash in 
 | `--certify` | — | Complete-prime enumeration and exact cover for supported binary point inputs. |
 | `--certify-systematic` | — | Certify each ordinary output with IPC global pricing, weighted integer search and SAT as needed. |
 | `--certification-time-limit` | Positive seconds | Shared post-minimization deadline per output, including proof checking. |
+| `--lut` | Optional integer 4–8 (default 6) | Synthesize an optimized BLIF network from binary `.type fr` points with at most K inputs per LUT. |
+| `--lut-resume` | Directory | Continue the latest verified integrated search state using the original PLA. |
+| `--lut-replay` | Directory | Start refinement from the saved post-IPC state in a new directory. |
+| `--single-output` | — | Minimize outputs independently and write separate one-output products. |
 | `--pool` | — | Enable bounded equal-cardinality cover pooling; implies sharing weights. |
 | `--lock-stats` | — | Report PI-insertion lock contention. |
 | `--checkpoint-after` | Nonnegative seconds | Elapsed time in the current invocation before requesting an ordinary projection checkpoint and exit. `0` disables. |
@@ -166,6 +272,12 @@ Arguments with values accept either `--name VALUE` or `--name=VALUE`. A dash in 
 | `--ipc-fallback-nodes` | `auto` or a positive integer | Shared bounded-finish allowance per native IPC master solve. The default adapts to measured parallel throughput. |
 | `--ipc-effort` | `0`, `1`, `2` | Native IPC master effort; default `0`. |
 | `--profile-pricing` | `0`, `1` | IPC pricing telemetry; default off (`0`). |
+| `--ipc-stall-rounds` | Positive integer | Consecutive joint misses before stopping. Default 3. |
+| `--ipc-checkpoint-rounds` | Positive integer | Also archive the best cover every N follow-up rounds. |
+| `--ipc-resume` | File | Resume a saved joint cover after rechecking the original PLA. |
+| `--ipc-seed-seconds` | Nonnegative seconds | Optionally shorten the scalar share of a fresh `--ipc-wall-time` run. |
+| `--ipc-portfolio` | 0 or 1 | Enable adaptive joint strategies and recombination of verified covers. Default `0`. |
+| `--ipc-wall-time` | Nonnegative seconds | Shared elapsed target for native multi-output binary IPC, including joint search. Default `0` disables it. |
 | `--ipc-time-target` | Nonnegative seconds | Soft per-output IPC wall target; `0` disables. Finishing work can exceed the target. |
 | `--ipc-terminal-reserve` | Nonnegative seconds | Set aside part of the IPC target for sustained local search over the final pool. Default `0` disables it. A positive reserve requires a larger `--ipc-time-target`. |
 | `--ipc-terminal-patience` | Nonnegative seconds | End the reserve early after a period without a smaller cover. The default is `8` seconds, capped at the duration of the main IPC search. Use `0` to disable early stopping for lack of progress. |

@@ -314,6 +314,7 @@ static void keep_tied_separator(
 
 static bool seed_find_bounded_separator(
     const int *anchor_row,
+    const unsigned char *polarity,
     int ninputs,
     int max_support,
     int on_rows,
@@ -358,6 +359,13 @@ static bool seed_find_bounded_separator(
         bool found = false;
         uint64_t best_uncovered = 0;
         do {
+            /* Bounded repair and tied short columns must respect the
+             * same verified directions as the initial greedy product. */
+            if (polarity) {
+                int i = 0;
+                while (i < support && anchor_row[indices[i]] == polarity[indices[i]]) ++i;
+                if (i < support) continue;
+            }
             memset(blocked, 0, (size_t)off_words * sizeof(uint64_t));
             for (int literal = 0; literal < support; ++literal) {
                 int vertex = indices[literal];
@@ -486,7 +494,7 @@ int progressive_seed_short_columns_with_ties(
             int support;
             column.best = coverage + (size_t)count * ow;
             if (!seed_find_bounded_separator(
-                    anchor, width, *depth, rows, off, ow, fw,
+                    anchor, prepared->polarity, width, *depth, rows, off, ow, fw,
                     prepared->on_columns, prepared->off_columns, NULL,
                     scratch, scratch + fw, selected, indices, &support, &column)) continue;
             int *pattern = patterns + (size_t)count * width;
@@ -678,6 +686,10 @@ static ProgressiveSeedStatus seed_build(
 
     if (!enable_greedy) goto GREEDY_FINISHED;
     while (!seed_words_empty(uncovered, on_words)) {
+#ifdef CCUBES_ADAPTIVE_PROTOTYPE
+        extern bool ipc_prototype_cancelled(void);
+        if (ipc_prototype_cancelled()) goto INVALID;
+#endif
         int anchor = -1;
         for (int word = 0; word < on_words && anchor < 0; ++word) {
             if (uncovered[word] != 0) {
@@ -701,6 +713,8 @@ static ProgressiveSeedStatus seed_build(
             uint64_t best_hits = 0;
             for (int vertex = 0; vertex < ninputs; ++vertex) {
                 if (selected[vertex]) continue;
+                if (prepared && prepared->polarity &&
+                    anchor_row[vertex] != prepared->polarity[vertex]) continue;
                 bool complement = anchor_row[vertex] == 2;
                 uint64_t hits = 0;
                 if (selected_count == 0 && prepared && prepared->off_one_counts) {
@@ -788,6 +802,7 @@ static ProgressiveSeedStatus seed_build(
             bounded_support > max_support &&
             !seed_find_bounded_separator(
                 anchor_row,
+                prepared ? prepared->polarity : NULL,
                 ninputs,
                 max_support,
                 on_rows,

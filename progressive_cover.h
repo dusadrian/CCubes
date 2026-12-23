@@ -126,6 +126,11 @@ typedef struct {
     int greedy_final_mip_focus;
     double greedy_final_mip_best_obj_stop;
     double time_limit_seconds;
+    bool joint_progress, joint_portfolio;
+    int joint_stall_rounds, joint_checkpoint_rounds;
+    double joint_seed_seconds;
+    const char *joint_destination, *joint_resume, *joint_source;
+    uint64_t wall_deadline_ns; /* Optional shared monotonic stop for multi-output search. */
     /* Final seconds of time_limit_seconds reserved for sustained local search
      * on the final pool; 0 disables. */
     double native_terminal_reserve_seconds;
@@ -150,6 +155,8 @@ typedef struct {
     size_t deferred_literal_bytes;
     /* Optional per-output staging budget for native joint candidates. */
     size_t joint_candidate_bytes;
+    bool lut_seed; /* Fixed master and private pricing work for LUT synthesis. */
+    const unsigned char *seed_polarity; /* Optional verified LUT directions, borrowed. */
     /* Stage a final exchange only for a single native point output. */
     bool large_exchanges;
 } ProgressiveCoverOptions;

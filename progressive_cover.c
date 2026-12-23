@@ -982,6 +982,78 @@ static void log_output_start(int index, int count) {
 #include "ipc_output_tasks.h"
 #endif
 
+/* A single process owns a parallel multi-output run. Each worker has a
+ * private chart and a share of the memory envelope. Static stripes keep
+ * the mapping independent of completion order. */
+typedef struct {
+    const PIstorage *outputs;
+    int inputs, count, workers;
+    const int *indices;
+    const ProgressiveCoverOptions *options;
+    ProgressiveCoverResult *results;
+    ProgressiveCoverStatus *statuses;
+    uint64_t scalar_end;
+} ParallelOutputs;
+
+static void run_parallel_outputs(uint64_t first, uint64_t end, uint64_t step,
+                              int id, int team, void *context) {
+    (void)id;
+    (void)team;
+    ParallelOutputs *job = context;
+    ProgressiveCoverOptions local = *job->options;
+    local.requested_threads = 1;
+    local.memory_budget_bytes /= job->workers;
+    ccubes_limit_current_thread(1);
+    for (uint64_t i = first; i < end; i += step) {
+        int o = job->indices[i];
+        uint64_t now = ccubes_monotonic_nanoseconds();
+        uint64_t left = 1 + (end - i - 1) / step;
+        /* Even when behind schedule, obtain a valid seed for each output.
+         * Zero would disable the deadline altogether. */
+        if (job->scalar_end)
+            local.time_limit_seconds = now < job->scalar_end
+                ? (job->scalar_end - now) / 1e9 / left : 1e-9;
+        log_output_start(o, job->count);
+        job->statuses[o] = progressive_cover_run_with_options(
+            &job->outputs[o], job->inputs, &local, &job->results[o]);
+    }
+    ccubes_limit_current_thread(0);
+}
+
+static ProgressiveCoverStatus *parallel_outputs(const PIstorage *outputs, int inputs, int count,
+        const ProgressiveCoverOptions *options, ProgressiveCoverResult *results) {
+    int *indices = calloc(count, sizeof(*indices));
+    ProgressiveCoverStatus *status = calloc(count, sizeof(*status));
+    if (!indices || !status) {
+        free(indices);
+        free(status);
+        return NULL;
+    }
+    int active = 0;
+    for (int i = 0; i < count; ++i)
+        if (outputs[i].ON_minterms && outputs[i].OFF_minterms) indices[active++] = i;
+    int workers = ccubes_effective_thread_count(options->requested_threads);
+    if (workers > active) workers = active;
+    uint64_t now = ccubes_monotonic_nanoseconds();
+    uint64_t remaining = options->wall_deadline_ns > now ? options->wall_deadline_ns - now : 0;
+    /* Favor shared-product improvements once each output has a valid seed. */
+    uint64_t share = remaining / 8;
+    if (options->joint_seed_seconds > 0 && options->joint_seed_seconds * 1e9 < share)
+        share = (uint64_t)(options->joint_seed_seconds * 1e9);
+    ParallelOutputs job = {outputs, inputs, count, workers, indices, options,
+                        results, status, options->wall_deadline_ns ? now + share : 0};
+    int used = 0;
+    if (!ccubes_parallel_for_counted(0, active, workers, true, run_parallel_outputs, &job, &used)) {
+        free(status);
+        status = NULL;
+    }
+    fprintf(stderr, "%s active=%d workers=%d seconds=%.6f\n",
+            options->wall_deadline_ns ? "CCUBES_TIMED_OUTPUTS" : "CCUBES_PARALLEL_OUTPUTS",
+            active, used, (ccubes_monotonic_nanoseconds() - now) / 1e9);
+    free(indices);
+    return status;
+}
+
 ProgressiveCoverStatus progressive_cover_run_multi(
     const PIstorage *outputs,
     int ninputs,
@@ -1005,17 +1077,28 @@ ProgressiveCoverStatus progressive_cover_run_multi(
     );
     ProgressiveCoverStatus overall_status = PROGRESSIVE_COVER_OK;
     ProgressiveCoverStatus *scheduled = NULL;
+    bool parallel = options->wall_deadline_ns || options->joint_progress;
 #ifdef CCUBES_DISCOVERY_MPI
-    scheduled = schedule_outputs(outputs, ninputs, noutputs, options, results);
+    if (ccubes_mpi_rwls_ranks() > 1) {
+        if (options->wall_deadline_ns) {
+            fprintf(stderr, "--ipc-wall-time uses a single process with --threads.\n");
+            return PROGRESSIVE_COVER_INVALID_INPUT;
+        }
+        parallel = false;
+    }
+#endif
+    if (parallel) {
+        scheduled = parallel_outputs(outputs, ninputs, noutputs, options, results);
+        if (!scheduled) return PROGRESSIVE_COVER_OUT_OF_MEMORY;
+    }
+#ifdef CCUBES_DISCOVERY_MPI
+    else scheduled = schedule_outputs(outputs, ninputs, noutputs, options, results);
 #endif
     for (int output = 0; output < noutputs; ++output) {
         ProgressiveCoverStatus status;
-#ifdef CCUBES_DISCOVERY_MPI
-        if (scheduled && output_has_work(&outputs[output])) {
+        if (scheduled && outputs[output].ON_minterms && outputs[output].OFF_minterms) {
             status = scheduled[output];
-        } else
-#endif
-        {
+        } else {
             log_output_start(output, noutputs);
             status = progressive_cover_run_with_options(
                 &outputs[output], ninputs, options, &results[output]

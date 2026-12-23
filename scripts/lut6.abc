@@ -1,0 +1,63 @@
+&get -n
+&st; &synch2; &if -m -a -K 6; &mfs -W 10
+&st; &dch; &if -m -a -K 6; &mfs -W 10
+
+&st; &synch2; &if -m -a -K 6; &mfs -W 10
+&st; &dch; &if -m -a -K 6; &mfs -W 10
+
+&st; &synch2; &if -m -a -K 6; &mfs -W 10
+&st; &dch; &if -m -a -K 6; &mfs -W 10
+
+&st; &synch2; &if -m -a -K 6; &mfs -W 10
+&st; &dch; &if -m -a -K 6; &mfs -W 10
+
+&st; &synch2; &if -m -a -K 6; &mfs -W 10
+&st; &dch; &if -m -a -K 6; &mfs -W 10
+
+&st; &synch2; &if -m -a -K 6; &mfs -W 10
+&st; &dch; &if -m -a -K 6; &mfs -W 10
+
+&st; &synch2; &if -m -a -K 6; &mfs -W 10
+&st; &dch; &if -m -a -K 6; &mfs -W 10
+
+&st; &synch2; &if -m -a -K 6; &mfs -W 10
+&st; &dch; &if -m -a -K 6; &mfs -W 10
+
+&st; &synch2; &if -m -a -K 6; &mfs -W 10
+&st; &dch; &if -m -a -K 6; &mfs -W 10
+
+&st; &synch2; &if -m -a -K 6; &mfs -W 10
+&st; &dch; &if -m -a -K 6; &mfs -W 10
+
+
+&st; &synch2; &if -m -a -K 6; &mfs -W 10
+&st; &dch; &if -m -a -K 6; &mfs -W 10
+
+&st; &synch2; &if -m -a -K 6; &mfs -W 10
+&st; &dch; &if -m -a -K 6; &mfs -W 10
+
+&st; &synch2; &if -m -a -K 6; &mfs -W 10
+&st; &dch; &if -m -a -K 6; &mfs -W 10
+
+&st; &synch2; &if -m -a -K 6; &mfs -W 10
+&st; &dch; &if -m -a -K 6; &mfs -W 10
+
+&st; &synch2; &if -m -a -K 6; &mfs -W 10
+&st; &dch; &if -m -a -K 6; &mfs -W 10
+
+&st; &synch2; &if -m -a -K 6; &mfs -W 10
+&st; &dch; &if -m -a -K 6; &mfs -W 10
+
+&st; &synch2; &if -m -a -K 6; &mfs -W 10
+&st; &dch; &if -m -a -K 6; &mfs -W 10
+
+&st; &synch2; &if -m -a -K 6; &mfs -W 10
+&st; &dch; &if -m -a -K 6; &mfs -W 10
+
+&st; &synch2; &if -m -a -K 6; &mfs -W 10
+&st; &dch; &if -m -a -K 6; &mfs -W 10
+
+&st; &synch2; &if -m -a -K 6; &mfs -W 10
+&st; &dch; &if -m -a -K 6; &mfs -W 10
+
+&put

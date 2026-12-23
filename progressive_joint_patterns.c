@@ -1,6 +1,7 @@
 /* Copyright (c) 2016–2026, Adrian Dusa. See LICENSE. */
 
 #include "progressive_patterns.h"
+#include "joint_redistribute.h"
 #include "progressive_literal_polish.h"
 #include "progressive_validation.h"
 #include "literal_cover.h"
@@ -9,6 +10,7 @@
 #include "cover_validation.h"
 #include "lagrangian.h"
 #include <limits.h>
+#include <sys/stat.h>
 
 typedef struct {
     int column, outputs, literals, tie;
@@ -777,6 +779,8 @@ static void joint_finish(PIstorage *out, int width, int outputs,
     if (seconds <= 0 || seconds > 10) seconds = 10;
     uint64_t started = ccubes_monotonic_nanoseconds();
     uint64_t deadline = refine ? pool->deadline : started + (uint64_t)(seconds * 1e9);
+    if (options->wall_deadline_ns && deadline > options->wall_deadline_ns)
+        deadline = options->wall_deadline_ns;
     if (started >= deadline) return;
     JointCover j = {.rows = out, .width = width, .outputs = outputs, .capacity = (int)capacity,
                     .preserve_counts = preserve_counts, .strictly_cheaper = refine};
@@ -904,6 +908,362 @@ done:
         pool->deadline = deadline;
     } else free(j.pool);
     free(j.best);
+}
+
+typedef struct {
+    JointOutput *data;
+    JointImprovement gain;
+    bool improved;
+    int method;
+} JointTrial;
+
+typedef struct {
+    const PIstorage *out;
+    const JointPoints *points;
+    int outputs, round, restart_trial;
+    uint64_t bytes, deadline;
+    bool fast;
+    JointTrial *trials;
+} JointBatch;
+
+static void run_joint_trials(uint64_t first, uint64_t end, uint64_t step,
+                             int id, int team, void *context) {
+    (void)id;
+    (void)team;
+    JointBatch *b = context;
+    for (uint64_t i = first; i < end; i += step) {
+        JointTrial *trial = b->trials + i;
+        uint64_t now = ccubes_monotonic_nanoseconds();
+        if (now >= b->deadline) break;
+        for (int o = 0; o < b->outputs; ++o) {
+            const PIstorage *p = b->out + o;
+            trial->data[o] = (JointOutput){.solution = p->solution, .terms = p->solmin};
+        }
+        uint32_t seed = (uint32_t)b->round * 2654435761u + (uint32_t)i;
+        /* Trial zero retains the original opening. Other opening trials
+         * polish first, then explore different relaxed transfer orders. */
+        if ((int)i == b->restart_trial) seed = 0;
+        trial->improved = joint_strategy_trial(b->points, trial->data, b->bytes,
+            b->deadline == UINT64_MAX ? -1.0 : (b->deadline - now) / 1e9,
+            b->fast, seed, !b->round, trial->method, &trial->gain);
+    }
+}
+
+static bool better_trial(const JointImprovement *a, const JointImprovement *b) {
+    if (a->products != b->products) return a->products < b->products;
+    if (a->literals != b->literals) return a->literals < b->literals;
+    return a->connections < b->connections;
+}
+
+/* Reserve one slot per method when possible. Allocate the rest by
+ * discounted wins per attempt, with a uniform prior and stable ties. */
+static void assign_portfolio(JointTrial *t, int n, int round, int restart,
+                             const double *wins, const double *runs) {
+    int count[JOINT_METHODS] = {0};
+    for (int i = 0; i < n; ++i) {
+        int m = (i + (n < JOINT_METHODS ? round % JOINT_METHODS : 0)) % JOINT_METHODS;
+        if (i >= JOINT_METHODS) {
+            double best = -1;
+            for (int j = 0; j < JOINT_METHODS; ++j) {
+                double priority = (1 + 8*wins[j]) / ((8 + runs[j]) * (1 + count[j]));
+                if (priority > best) { m = j; best = priority; }
+            }
+        }
+        if (i == restart || (!round && !i)) m = JOINT_DELETE;
+        else if (!round && i == 1) m = JOINT_RELAX;
+        t[i].method = m;
+        ++count[m];
+    }
+    fprintf(stderr, "CCUBES_JOINT_PORTFOLIO round=%d slots=", round);
+    for (int m = 0; m < JOINT_METHODS; ++m) fprintf(stderr, "%s%d", m ? "," : "", count[m]);
+    fputc('\n', stderr);
+}
+
+/* Merge complete parents in input-major order. A failed attempt leaves
+ * both parents intact, including when scratch or elapsed time runs out. */
+static bool combine_trials(JointTrial *best, const JointTrial *donor, const JointPoints *points,
+                           int width, int outputs, uint64_t bytes, uint64_t end, uint32_t seed) {
+    size_t overhead = sizeof(JointOutput)*(size_t)outputs;
+    if (bytes <= overhead) return false;
+    JointOutput *mix = calloc(outputs, sizeof(*mix));
+    if (!mix) return false;
+    bytes -= overhead;
+    bool accepted = false;
+    for (int o = 0; o < outputs; ++o) {
+        const JointOutput *a = best->data+o, *b = donor->data+o;
+        if (a->count > INT_MAX/width - b->count) goto done;
+        int k = a->count + b->count;
+        if (!k) continue;
+        size_t size = (size_t)k * width * sizeof(int);
+        if (size >= bytes) goto done;
+        int *x = malloc(size);
+        if (!x) goto done;
+        bytes -= size;
+        mix[o].solution = x;
+        mix[o].terms = k;
+        for (int j = 0; j < width; ++j) {
+            if (a->count) memcpy(x+j*k, a->replacement+j*a->count, a->count*sizeof(int));
+            if (b->count) memcpy(x+j*k+a->count, b->replacement+j*b->count, b->count*sizeof(int));
+        }
+    }
+    uint64_t now = ccubes_monotonic_nanoseconds();
+    JointImprovement gain;
+    if (now < end && joint_strategy_trial(points, mix, bytes,
+            end == UINT64_MAX ? -1.0 : (end-now)/1e9, 0, seed, 0, JOINT_MERGE, &gain)
+            && better_trial(&gain, &best->gain)) {
+        for (int o = 0; o < outputs; ++o) {
+            free(best->data[o].replacement);
+            best->data[o].replacement = mix[o].replacement;
+            best->data[o].count = mix[o].count;
+            mix[o].replacement = NULL;
+        }
+        best->gain.products = gain.products;
+        best->gain.literals = gain.literals;
+        best->gain.connections = gain.connections;
+        accepted = true;
+    }
+done:
+    for (int o = 0; o < outputs; ++o) {
+        free((void *)mix[o].solution);
+        free(mix[o].replacement);
+    }
+    free(mix);
+    return accepted;
+}
+
+static bool checkpoint_joint(const ProgressiveCoverOptions *options, const PIstorage *out,
+                             JointOutput *data, int width, int outputs, int next,
+                             bool archive, uint64_t bytes) {
+    if (!options || !options->joint_destination) return true;
+    const char *dst = options->joint_destination;
+    size_t length = strlen(dst) + 64;
+    char *path = malloc(length);
+    if (!path) return false;
+    if (archive) snprintf(path, length, "%s.round-%06d.pla", dst, next-1);
+    else snprintf(path, length, "%s.checkpoint.pla", dst);
+    for (int o = 0; o < outputs; ++o) {
+        data[o].solution = out[o].solution;
+        data[o].terms = out[o].solmin;
+    }
+    struct stat src, dst_stat;
+    bool collision = options->joint_source && !stat(path, &dst_stat) &&
+        !stat(options->joint_source, &src) && src.st_dev == dst_stat.st_dev &&
+        src.st_ino == dst_stat.st_ino;
+    bool ok = !collision && joint_save_checkpoint(path, data, width, outputs, next, bytes);
+    fprintf(stderr, "CCUBES_JOINT_CHECKPOINT status=%s next_round=%d path=%s\n",
+            ok ? "ok" : "failed", next, path);
+    free(path);
+    return ok;
+}
+
+/* Only the coordinator changes out, after every worker has returned.
+ * Trial order breaks ties, independent of the order in which workers finish. */
+static bool redistribute(PIstorage *out, int width, int outputs, int threads,
+                         const ProgressiveCoverOptions *options, JointResult *joint) {
+    if (outputs < 2 || width <= 0) return true;
+    bool progress = options && options->joint_progress;
+    bool portfolio = progress && options->joint_portfolio;
+    double wins[JOINT_METHODS] = {0}, runs[JOINT_METHODS] = {0};
+    bool resume = progress && options->joint_resume;
+    bool fast = options && options->stop_on_stalled_recovery;
+    double seconds = fast ? 3.0 : 90.0;
+    if (options && options->time_limit_seconds > 0 && options->time_limit_seconds < seconds)
+        seconds = options->time_limit_seconds;
+    uint64_t bytes = options ? options->memory_budget_bytes : UINT64_C(268435456);
+    uint64_t start = ccubes_monotonic_nanoseconds();
+    uint64_t end = options && options->wall_deadline_ns ? options->wall_deadline_ns
+        : progress ? UINT64_MAX : start + (uint64_t)(seconds * 1e9);
+    uint64_t overhead = sizeof(JointTrial) + sizeof(JointOutput) * (uint64_t)outputs;
+    if (bytes <= overhead) return !progress;
+
+    JointOutput *care = calloc(outputs, sizeof(*care));
+    if (!care) return !progress;
+    uint64_t terms = 0, live = 0;
+    for (int o = 0; o < outputs; ++o) {
+        care[o] = (JointOutput){.on = out[o].ON_set, .off = out[o].OFF_set,
+            .positives = out[o].ON_minterms, .negatives = out[o].OFF_minterms};
+        terms += out[o].solmin;
+    }
+    bytes -= (uint64_t)outputs * sizeof(*care);
+    if (!resume && !checkpoint_joint(options, out, care, width, outputs, 0, false, bytes)) {
+        free(care);
+        return false;
+    }
+    uint64_t ready = ccubes_monotonic_nanoseconds();
+    if (ready >= end || bytes <= overhead) {
+        free(care);
+        return !resume;
+    }
+    JointPoints *points = joint_points_create(care, width, outputs, bytes - overhead,
+        end == UINT64_MAX ? -1.0 : (end - ready) / 1e9, &live);
+    if (!points) {
+        fprintf(stderr, "CCUBES_JOINT_STOP reason=point-index-unavailable\n");
+        free(care);
+        return !resume;
+    }
+    bytes -= live;
+    bool ok = true;
+    int first = 0;
+    if (resume) {
+        JointImprovement cost = {0};
+        if (!joint_load_checkpoint(options->joint_resume, points, care, &first, bytes, &cost)) {
+            fprintf(stderr, "Invalid or incompatible joint checkpoint %s\n", options->joint_resume);
+            free(care);
+            joint_points_destroy(points);
+            return false;
+        }
+        for (int o = 0; o < outputs; ++o) {
+            free(out[o].solution);
+            out[o].solution = care[o].replacement;
+            out[o].solmin = care[o].count;
+            out[o].pi_chart_optimal = false;
+        }
+        terms = cost.connections;
+        joint->initial = joint->products = cost.initial;
+        joint->initial_literals = joint->literals = cost.initial_literals;
+        joint->connections = terms;
+        joint->installed = true;
+        fprintf(stderr, "CCUBES_JOINT_RESUME next_round=%d products=%d\n", first, cost.initial);
+        ok = checkpoint_joint(options, out, care, width, outputs, first, false, bytes);
+    }
+    bool timed = options && options->wall_deadline_ns;
+    enum { RESTART_INTERVAL = 2 };
+    int patience = progress && options->joint_stall_rounds ? options->joint_stall_rounds : 3;
+    int workers = 1, stalled = 0;
+    if ((progress || timed) && terms > 1) {
+        workers = ccubes_effective_thread_count(threads);
+        if (terms < (uint64_t)workers) workers = (int)terms;
+        /* Reserve space for private incidence lists, coverage counters
+         * and replacement matrices before a measured peak is available. */
+        uint64_t estimate = overhead + 4 * live + terms * (2048 + sizeof(int) * width);
+        while (workers > 1 && bytes / workers < estimate) --workers;
+    }
+    fprintf(stderr, "CCUBES_JOINT_POINTS bytes=%llu seconds=%.6f opening_trials=%d\n",
+            (unsigned long long)live, (ccubes_monotonic_nanoseconds() - start) / 1e9, workers);
+    bool restarted = false;
+    fprintf(stderr, "CCUBES_JOINT_POLICY stop=%s patience=%d restart_interval=%d\n",
+            end == UINT64_MAX ? "progress" : "bounded", patience, RESTART_INTERVAL);
+    for (int round = first; ok && round < INT_MAX-1; ++round) {
+        uint64_t now = ccubes_monotonic_nanoseconds();
+        if (now >= end || bytes / workers <= overhead) break;
+        JointTrial *trials = calloc(workers, sizeof(*trials));
+        JointOutput *data = calloc((size_t)outputs * workers, sizeof(*data));
+        if (!trials || !data) {
+            free(trials);
+            free(data);
+            break;
+        }
+        for (int i = 0; i < workers; ++i) trials[i].data = data + (size_t)i * outputs;
+        /* Preserve most of the shared deadline for rounds from each winner. */
+        uint64_t stop = round || end == UINT64_MAX ? end : now + (end - now) / (timed ? 6 : 3);
+        /* Reapply the initial polish and deletion strategy to the current
+         * winner. Keep the other trials exploring relaxed transfers. Once
+         * tried, the deterministic restart needs a changed cover to retry. */
+        int restart = round && round % RESTART_INTERVAL == 0 && !restarted ? workers - 1 : -1;
+        if (portfolio) assign_portfolio(trials, workers, round, restart, wins, runs);
+        JointBatch batch = {out, points, outputs, round, restart, bytes / workers - overhead,
+                            stop, fast, trials};
+        int used = 0, winner = -1;
+        ccubes_parallel_for_counted(0, workers, workers, true, run_joint_trials, &batch, &used);
+        for (int i = 0; i < workers; ++i)
+            if (trials[i].improved &&
+                (winner < 0 || better_trial(&trials[i].gain, &trials[winner].gain))) winner = i;
+        if (portfolio) {
+            for (int m = 0; m < JOINT_METHODS; ++m) {
+                wins[m] *= 0.75;
+                runs[m] *= 0.75;
+            }
+            for (int i = 0; i < workers; ++i) runs[trials[i].method]++;
+            if (winner >= 0) {
+                int method = trials[winner].method;
+                wins[method]++;
+                int before = trials[winner].gain.products, tried = 0, merged = 0;
+                /* Try the best donor from each other strategy. Bound the
+                 * serial work and retain the original winner on any tie. */
+                uint64_t spare = bytes - overhead * workers;
+                for (int i = 0; i < workers; ++i) if (trials[i].improved)
+                    spare -= trials[i].gain.connections * width * sizeof(int);
+                for (int m = 0; m < JOINT_METHODS && ccubes_monotonic_nanoseconds() < stop; ++m) {
+                    int donor = -1;
+                    for (int i = 0; i < workers; ++i)
+                        if (i != winner && trials[i].improved && trials[i].method == m &&
+                            (donor < 0 || better_trial(&trials[i].gain, &trials[donor].gain))) donor = i;
+                    if (donor < 0) continue;
+                    ++tried;
+                    if (combine_trials(trials+winner, trials+donor, points, width, outputs,
+                                       spare/2, stop, (uint32_t)round * 31u + m + 1)) {
+                        ++merged;
+                        wins[m] += 0.5;
+                    }
+                }
+                fprintf(stderr, "CCUBES_JOINT_MERGE round=%d method=%d tried=%d accepted=%d products=%d->%d\n",
+                        round, method, tried, merged, before, trials[winner].gain.products);
+            }
+        }
+        if (winner >= 0) {
+            JointTrial *best = trials + winner;
+            for (int o = 0; o < outputs; ++o) {
+                free(out[o].solution);
+                out[o].solution = best->data[o].replacement;
+                out[o].solmin = best->data[o].count;
+                out[o].pi_chart_optimal = false;
+            }
+            JointImprovement gain = best->gain;
+            if (!joint->initial) {
+                joint->initial = gain.initial;
+                joint->initial_literals = gain.initial_literals;
+            }
+            joint->installed = true;
+            joint->products = gain.products;
+            joint->literals = gain.literals;
+            joint->connections = gain.connections;
+            fprintf(stderr, "CCUBES_JOINT_REDISTRIBUTION before=%d products=%d before_literals=%llu "
+                    "literals=%llu passes=%d seconds=%.6f round=%d workers=%d winner=%d connections=%llu\n",
+                    gain.initial, gain.products, (unsigned long long)gain.initial_literals,
+                    (unsigned long long)gain.literals, gain.passes,
+                    (ccubes_monotonic_nanoseconds() - now) / 1e9, round, used, winner,
+                    (unsigned long long)gain.connections);
+        }
+        if (round) {
+            stalled = winner < 0 ? stalled + 1 : 0;
+            restarted = winner < 0 && (restarted || restart >= 0);
+            fprintf(stderr, "CCUBES_JOINT_ROUND round=%d workers=%d winner=%d elapsed=%.6f "
+                            "restart_trial=%d stalled=%d\n",
+                    round, used, winner, (ccubes_monotonic_nanoseconds() - start) / 1e9,
+                    restart, stalled);
+        }
+        for (int i = 0; i < workers; ++i) if (i != winner && trials[i].improved)
+            for (int o = 0; o < outputs; ++o) free(trials[i].data[o].replacement);
+        uint64_t peak = 0;
+        int initial = 0;
+        for (int i = 0; i < workers; ++i) {
+            if (trials[i].gain.peak_bytes > peak) peak = trials[i].gain.peak_bytes;
+            if (trials[i].gain.initial > initial) initial = trials[i].gain.initial;
+        }
+        free(data);
+        free(trials);
+        /* No worker owns the incumbent here. Archive even an unchanged
+         * winner at a round boundary, independently of wall snapshots. */
+        ok = checkpoint_joint(options, out, care, width, outputs, round+1, false, bytes);
+        if (ok && round && progress && options->joint_checkpoint_rounds &&
+            round % options->joint_checkpoint_rounds == 0)
+            ok = checkpoint_joint(options, out, care, width, outputs, round+1, true, bytes);
+        if (stalled >= patience) break;
+        if (!round) {
+            if (initial < 2 || !peak) break;
+            workers = ccubes_effective_thread_count(threads);
+            if (workers > initial) workers = initial;
+            /* Allow room for larger incidence lists and new attachments. */
+            uint64_t per_worker = peak > bytes / 2 ? bytes : peak * 2;
+            while (workers > 1 && (bytes / workers <= overhead || bytes / workers - overhead < per_worker)) --workers;
+        }
+    }
+    fprintf(stderr, "CCUBES_JOINT_STOP reason=%s stalled=%d\n",
+            !ok ? "checkpoint-error" : stalled >= patience ? "stagnation" :
+            ccubes_monotonic_nanoseconds() >= end ? "deadline" : "resource-or-trivial", stalled);
+    free(care);
+    joint_points_destroy(points);
+    return ok;
 }
 
 static void report_joint(const JointResult *r, bool ordinary, bool preserve_counts) {
@@ -1365,9 +1725,14 @@ static void fast_scalar_finish(PIstorage *pi, int width, const ProgressiveCoverO
     bounded_mmcs_prepared_rows_destroy(&p);
 }
 
-void progressive_finish_outputs(PIstorage *out, int width, int outputs, bool binary_points,
+bool progressive_finish_outputs(PIstorage *out, int width, int outputs, bool binary_points,
                                 const ProgressiveCoverOptions *options, ProgressiveCoverResult *results) {
     JointResult result = {0};
+    if (options->joint_resume) {
+        bool ok = redistribute(out, width, outputs, options->requested_threads, options, &result);
+        if (ok) report_joint(&result, false, false);
+        return ok;
+    }
     JointPool pool = {0};
     joint_finish(out, width, outputs, options, false, false, &result, &pool, NULL, false);
     if (binary_points)
@@ -1414,7 +1779,10 @@ void progressive_finish_outputs(PIstorage *out, int width, int outputs, bool bin
         fast_scalar_finish(out, width, options);
     if (binary_points)
         polish_joint_minterms(out, width, outputs, options->memory_budget_bytes, &result);
+    if (binary_points && !redistribute(out, width, outputs, options->requested_threads, options, &result))
+        return false;
     report_joint(&result, false, false);
+    return true;
 }
 
 void ordinary_binary_finish(PIstorage *out, int width, int outputs, int threads,
@@ -1428,5 +1796,6 @@ void ordinary_binary_finish(PIstorage *out, int width, int outputs, int threads,
     polish_binary_outputs(out, width, outputs, threads, &result, false, 0);
     /* Score pairs against the already accepted single-cube result. */
     polish_binary_outputs(out, width, outputs, 1, &result, true, 0);
+    if (!preserve_counts) redistribute(out, width, outputs, threads, NULL, &result);
     report_joint(&result, true, preserve_counts);
 }

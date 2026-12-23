@@ -35,6 +35,7 @@ typedef struct {
     /* Owned lookup/cache state. Mutate retained columns through insert;
      * a deep copy of the arrays must start with a NULL index. */
     struct ProgressiveNativeMasterIndex *index;
+    bool lut_seed;
 } ProgressiveNativeMaster;
 
 bool progressive_native_master_initialize(

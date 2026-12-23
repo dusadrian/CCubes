@@ -101,6 +101,7 @@ typedef struct {
     int off_column_words;
     uint64_t *on_bits;
     uint64_t *off_bits;
+    const unsigned char *polarity; /* Borrowed, NULL for unrestricted pricing. */
     uint64_t *on_columns;
     uint64_t *off_columns;
     uint32_t *on_column_prefix_ones;
@@ -143,6 +144,10 @@ typedef struct {
     int shard_end;
     /* Absolute CLOCK_MONOTONIC deadline; zero means unlimited. */
     uint64_t deadline_nanoseconds;
+    /* Interleaved anchor sequences with independent cumulative DFS limits.
+     * Zero tasks retains ordinary shared search. */
+    int logical_tasks;
+    uint64_t nodes_per_task;
 } WeightedMMCSPriceOptions;
 
 /*

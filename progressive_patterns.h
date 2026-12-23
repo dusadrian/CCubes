@@ -21,7 +21,7 @@ void progressive_large_chart(const WeightedMMCSPreparedRows *p, int columns, con
                              const uint64_t *coverage, int limit, size_t memory,
                              ProgressiveCoverResult *result);
 
-void progressive_finish_outputs(PIstorage *outputs, int width, int count, bool binary_points,
+bool progressive_finish_outputs(PIstorage *outputs, int width, int count, bool binary_points,
                                 const ProgressiveCoverOptions *options, ProgressiveCoverResult *results);
 
 /* Run after scalar selection and any requested proofs on binary point rows. */

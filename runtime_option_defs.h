@@ -7,6 +7,12 @@
 */
 
 /* Included repeatedly with PUBLIC_OPTION defined. */
+PUBLIC_OPTION(PROGRESSIVE_WALL_TIME, "ipc-wall-time", NUMBER, 0, 86400000, NULL, "Shared elapsed target in seconds for native multi-output binary IPC, including joint search. 0 disables")
+PUBLIC_OPTION(PROGRESSIVE_PORTFOLIO, "ipc-portfolio", INTEGER, 0, 1, NULL, "Use adaptive joint strategies and recombine verified covers (default 0)")
+PUBLIC_OPTION(PROGRESSIVE_STALL_ROUNDS, "ipc-stall-rounds", INTEGER, 1, INT_MAX, NULL, "Stop joint search after this many consecutive rounds without improvement (default 3)")
+PUBLIC_OPTION(PROGRESSIVE_CHECKPOINT_ROUNDS, "ipc-checkpoint-rounds", INTEGER, 1, INT_MAX, NULL, "Keep a separate best PLA every N completed joint follow-up rounds")
+PUBLIC_OPTION(PROGRESSIVE_RESUME, "ipc-resume", PATH, 0, 0, NULL, "Validate this joint checkpoint against the original PLA and continue from its best cover")
+PUBLIC_OPTION(PROGRESSIVE_SEED_SECONDS, "ipc-seed-seconds", NUMBER, 0, 86400000, NULL, "Optional upper target for the scalar part of --ipc-wall-time in seconds")
 PUBLIC_OPTION(PROGRESSIVE_TIME_LIMIT_SECONDS, "ipc-time-target", NUMBER, 0, DBL_MAX, NULL, "Soft IPC search time per output in seconds. Dedicated pricing and finishing can add time. 0 disables the target")
 PUBLIC_OPTION(PROGRESSIVE_TERMINAL_RESERVE_SECONDS, "ipc-terminal-reserve", NUMBER, 0, DBL_MAX, NULL, "Seconds reserved within --ipc-time-target for final native IPC local search. 0 disables")
 PUBLIC_OPTION(PROGRESSIVE_TERMINAL_PATIENCE_SECONDS, "ipc-terminal-patience", NUMBER, 0, DBL_MAX, NULL, "End the terminal reserve after this many seconds without a smaller cover; 0 spends the whole reserve")

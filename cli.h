@@ -29,6 +29,10 @@ typedef struct {
     int solver;
     int effort;
     bool deterministic;
+    bool single_output;
+    bool lut;
+    int lut_size;
+    char *lut_resume, *lut_replay;
     bool certify;
     bool certify_systematic;
     double systematic_sat_overlap;
