@@ -24,6 +24,7 @@ typedef struct {
     Removal *order;
     bool preserve_counts;
     bool strictly_cheaper;
+    bool prune_retained;
     int best_rows;
     uint64_t best_literals, best_connections;
     NsatBudget budget;
@@ -176,6 +177,11 @@ static void select_products(JointCover *j, const int *selection, int count, bool
         else {
             ++rows;
             literals += j->order[t].literals;
+            /* Later deletions cannot cover a retained product's ON witness.
+             * Keep equal costs alive for the connection tie-break. */
+            if (j->prune_retained &&
+                (rows > j->best_rows ||
+                 (rows == j->best_rows && literals > j->best_literals))) return;
         }
     }
     if (rows > j->best_rows || (rows == j->best_rows && literals > j->best_literals)) return;
@@ -750,9 +756,11 @@ done:
     nsat_free(&j->budget, cost, (size_t)j->count * sizeof(*cost));
 }
 
+typedef enum { JOINT_ORDINARY, JOINT_IPC_POINTS, JOINT_IPC_PATTERNS } JointSource;
+
 static void joint_finish(PIstorage *out, int width, int outputs,
                          const ProgressiveCoverOptions *options,
-                         bool preserve_counts, bool ordinary, JointResult *result,
+                         bool preserve_counts, JointSource source, JointResult *result,
                          JointPool *pool, const ProgressiveCoverResult *candidates,
                          bool refine) {
     if (outputs < 2 || width <= 0) return;
@@ -782,7 +790,16 @@ static void joint_finish(PIstorage *out, int width, int outputs,
     if (options->wall_deadline_ns && deadline > options->wall_deadline_ns)
         deadline = options->wall_deadline_ns;
     if (started >= deadline) return;
-    JointCover j = {.rows = out, .width = width, .outputs = outputs, .capacity = (int)capacity,
+    /* Restrict early exits to normal symbolic IPC. Changing work consumed
+     * by a trial can affect later decisions under an explicit deadline. */
+    bool prune = source == JOINT_IPC_PATTERNS &&
+                 options->master_backend == PROGRESSIVE_MASTER_NATIVE &&
+                 !options->stop_on_stalled_recovery && options->native_effort_level == 0 &&
+                 options->native_exact_pricing && options->native_repair_pricing &&
+                 !options->joint_progress && !options->wall_deadline_ns &&
+                 options->time_limit_seconds == 0 && options->global_bound_time_limit_seconds == 0;
+    JointCover j = {.rows = out, .prune_retained = prune,
+                    .width = width, .outputs = outputs, .capacity = (int)capacity,
                     .preserve_counts = preserve_counts, .strictly_cheaper = refine};
     j.budget.limits = (NsatLimits){.work = refine ? JOINT_REFINE_WORK : UINT64_C(1500000000),
                                    .memory_bytes = options->memory_budget_bytes,
@@ -853,7 +870,8 @@ static void joint_finish(PIstorage *out, int width, int outputs,
     for (int o = 0; o < outputs && j.count < j.capacity; ++o) {
         for (int r = 0; r < out[o].ON_minterms && j.count < j.capacity; ++r) {
             if (!nsat_work(&j.budget, j.count)) goto publish;
-            int id = ordinary && out[o].ON_projection_ids ? out[o].ON_projection_ids[r] : -1;
+            int id = source == JOINT_ORDINARY && out[o].ON_projection_ids
+                ? out[o].ON_projection_ids[r] : -1;
             if (!add_candidate(&j, out[o].ON_set + (size_t)r * width, id)) goto publish;
         }
     }
@@ -1733,8 +1751,9 @@ bool progressive_finish_outputs(PIstorage *out, int width, int outputs, bool bin
         if (ok) report_joint(&result, false, false);
         return ok;
     }
+    JointSource source = binary_points ? JOINT_IPC_POINTS : JOINT_IPC_PATTERNS;
     JointPool pool = {0};
-    joint_finish(out, width, outputs, options, false, false, &result, &pool, NULL, false);
+    joint_finish(out, width, outputs, options, false, source, &result, &pool, NULL, false);
     if (binary_points)
         polish_binary_outputs(out, width, outputs, 1, &result, true, options->memory_budget_bytes);
     if (binary_points && results) {
@@ -1763,7 +1782,7 @@ bool progressive_finish_outputs(PIstorage *out, int width, int outputs, bool bin
         if (limits.memory_budget_bytes > PROGRESSIVE_LITERAL_COVER_BYTES)
             limits.memory_budget_bytes = PROGRESSIVE_LITERAL_COVER_BYTES;
         if (limits.memory_budget_bytes && result.products <= LITERAL_COVER_MAX_TERMS)
-            joint_finish(out, width, outputs, &limits, false, false, &proposal, &pool, results, true);
+            joint_finish(out, width, outputs, &limits, false, source, &proposal, &pool, results, true);
         if (proposal.installed) {
             result.products = proposal.products;
             result.literals = proposal.literals;
@@ -1791,7 +1810,8 @@ void ordinary_binary_finish(PIstorage *out, int width, int outputs, int threads,
     if (outputs > 1) {
         ProgressiveCoverOptions options;
         progressive_cover_options_default(&options, width, width, 2);
-        joint_finish(out, width, outputs, &options, preserve_counts, true, &result, NULL, NULL, false);
+        joint_finish(out, width, outputs, &options, preserve_counts, JOINT_ORDINARY,
+                     &result, NULL, NULL, false);
     }
     polish_binary_outputs(out, width, outputs, threads, &result, false, 0);
     /* Score pairs against the already accepted single-cube result. */
